@@ -1,0 +1,25 @@
+#!/bin/sh
+# Prints the modem's IMS (VoLTE) registration for phone-telephonyd
+# (telephonyd/src/ims.hpp): registered, registering, not-registered or
+# limited-registered, as QMI's IMS application service (IMSA) reports it.
+# Exits 1 with why when the modem does not say; telephonyd kills it after
+# 10 s (the phone's busybox has no timeout).
+#
+#   ims-status [qrtr://<node>]
+set -u
+dev=${1:-qrtr://0}
+
+if ! out=$(qmicli -d "$dev" --imsa-get-ims-registration-status 2>&1); then
+	echo "ims-status: $(printf '%s\n' "$out" | sed -n '/./{p;q;}')" >&2
+	exit 1
+fi
+state=$(printf '%s\n' "$out" | sed -n "s/^[[:space:]]*Status: '\([a-z-]*\)'.*/\1/p" | head -n 1)
+case $state in
+registered | registering | not-registered | limited-registered)
+	echo "$state"
+	;;
+*)
+	echo "ims-status: no registration status in the modem's answer" >&2
+	exit 1
+	;;
+esac
