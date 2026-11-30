@@ -1,0 +1,37 @@
+# kario-bsp's checks (README.md). KARIO is a kario checkout: its
+# scripts/yocto-check.py checks each layer as it builds on meta-phone, and
+# its tools/sku.py checks the boards' machines in these layers.
+KARIO ?= ../kario
+KARIODIR = $(abspath $(KARIO))
+LAYERS = meta-kario-qcom meta-kario-sdm845
+empty :=
+space := $(empty) $(empty)
+
+.PHONY: test publish
+
+test:
+	@test -f $(KARIODIR)/tools/sku.py || { echo "make test: no kario checkout at $(KARIODIR) (KARIO=<checkout>)" >&2; exit 1; }
+	python3 scripts/layer_check.py
+	python3 scripts/layer_check_test.py
+	python3 tests/abslot-test.py
+	python3 tests/rauc-abl-test.py $(KARIODIR)
+	python3 tests/btaddr-test.py
+	python3 tests/pdc-select-test.py
+	python3 tests/uim-select-test.py
+	python3 tests/ims-status-test.py
+	python3 tests/sim-phonebook-test.py
+	python3 tests/q6voice-test.py
+	python3 tests/ath10k-vht-test.py
+	python3 tests/ucm-speaker-test.py
+	python3 tests/nfc-test.py $(KARIODIR)
+	python3 tests/camera-test.py $(KARIODIR)
+	python3 tests/gnss-test.py
+	python3 tests/gnss-stack-test.py $(KARIODIR)
+	python3 tests/wifi-diag-test.py
+	for l in $(LAYERS); do python3 $(KARIODIR)/scripts/yocto-check.py --layer $$l $(KARIODIR) || exit 1; done
+	KARIO_BSP_LAYERS=$(subst $(space),:,$(addprefix $(CURDIR)/,$(LAYERS))) python3 $(KARIODIR)/tools/sku.py check
+
+# This repository as its one commit, pushed over the remote's (kario's
+# scripts/publish.sh); kario then pins it in yocto/kas/phone-fajita.yml.
+publish:
+	sh $(KARIODIR)/scripts/publish.sh "kario-bsp: Kario's public BSP layers (Qualcomm glue, OnePlus 6T)"

@@ -1,0 +1,274 @@
+#!/bin/sh
+# Opens the SIM's primary provisioning session when the modem has not: on
+# Qualcomm phones Android's radio stack does it, and without it ModemManager
+# finds no SIM. The session goes to the first slot whose card has a USIM
+# application, else a SIM one, as qmicli reports them: slot 1 before slot 2
+# with two cards, the slot whose card kario's ModemManager takes for the
+# modem's (patched in meta-phone); a session on another slot, or on a card
+# taken out, is closed first.
+#
+# Run once (phone-qcom-uim, before ModemManager) it opens the session and
+# exits. With --watch (phone-qcom-uim-watch) it stays, for cards inserted,
+# removed or swapped and modems restarted while the phone runs: it looks
+# again on each of the modem's slot status indications and every --poll
+# seconds (60) for what they do not tell, as a restarted modem. A session
+# it opens then gets the carrier's configuration (pdc-select, beside this
+# script) and, when ModemManager gave up on the modem before the session
+# was open (sim-missing: it judges the SIM only as it probes), ModemManager
+# has the modem probed again. The journal gets a line when something
+# changes, never a card's ICCID.
+#
+#   uim-select [qrtr://<node>]
+#   uim-select --watch [--poll <seconds>] [qrtr://<node>]
+set -u
+dev=qrtr://0
+watch=
+poll=60
+while [ $# -gt 0 ]; do
+	case $1 in
+	--watch) watch=1 ;;
+	--poll) poll=$2; shift ;;
+	*) dev=$1 ;;
+	esac
+	shift
+done
+here=$(dirname "$0")
+gw="session-type=primary-gw-provisioning"
+
+# The card status as "<session> <slot> <app> <aid> <starting>": the slot of
+# the open session, the slot the session belongs on, its application and
+# AID there (- for a 2G SIM's, which has none) and the first slot before it
+# whose card lists no application yet, a card still starting (0 or - for
+# none).
+look() {
+	status=$(qmicli -d "$dev" --uim-get-card-status 2>/dev/null) || return 1
+	read -r session slot app aid starting <<EOF
+$(printf '%s\n' "$status" | awk -v q="'" '
+	/Primary GW:/ {
+		if (match($0, "slot " q "[0-9]+" q))
+			session = substr($0, RSTART + 6, RLENGTH - 7) + 0
+		next
+	}
+	/^Slot \[[0-9]+\]:/ { s = substr($0, 7) + 0; if (s > n) n = s; t = ""; next }
+	s && /Card state:/ { present[s] = ($0 ~ (q "present" q)); next }
+	s && /Application type:/ {
+		t = ""
+		if ($0 ~ (q "usim ")) t = "usim"
+		else if ($0 ~ (q "sim ")) t = "sim"
+		next
+	}
+	s && t != "" && /Application ID:/ {
+		id = ""
+		if ((getline id) > 0) {
+			gsub(/[[:space:]]/, "", id)
+			if (id !~ /^[0-9A-Fa-f:]+$/) id = "-"
+		}
+		if (!((s " " t) in aid)) aid[s " " t] = id
+		t = ""
+		next
+	}
+	END {
+		pick = starting = 0
+		for (i = 1; i <= n && !pick; i++) {
+			if (!present[i])
+				continue
+			if ((i " usim") in aid) { pick = i; t = "usim" }
+			else if ((i " sim") in aid) { pick = i; t = "sim" }
+			else if (!starting) starting = i
+		}
+		if (pick)
+			printf "%d %d %s %s %d\n", session, pick, t, aid[pick " " t], starting
+		else
+			printf "%d 0 - - %d\n", session, starting
+	}')
+EOF
+}
+
+# One look and what it calls for. Sets state, one word and a slot, acted
+# when the session was opened, moved or closed, and news, the journal's
+# lines for that. With patient set, a card still starting is waited for
+# rather than passed over for a later slot.
+ensure() {
+	news='' acted=''
+	if ! look; then
+		state=down
+		return
+	fi
+	if [ -n "$patient" ] && [ "$starting" -ne 0 ]; then
+		state="starting $starting"
+		return
+	fi
+	if [ "$session" -ne 0 ] && [ "$session" -eq "$slot" ]; then
+		state="open $slot"
+		return
+	fi
+	if [ "$session" -ne 0 ]; then
+		if out=$(qmicli -d "$dev" --uim-change-provisioning-session="activate=no,$gw" 2>&1); then
+			news="${news}uim-select: closed the session on slot $session
+"
+			acted=1
+		else
+			news="${news}uim-select: the modem keeps the session on slot $session: $out
+"
+		fi
+	fi
+	if [ "$slot" -eq 0 ]; then
+		state=none
+		return
+	fi
+	with="slot=$slot,activate=yes,$gw"
+	[ "$aid" = - ] || with="$with,aid=$aid"
+	if out=$(qmicli -d "$dev" --uim-change-provisioning-session="$with" 2>&1); then
+		news="${news}uim-select: opened the primary provisioning session on the $app application in slot $slot
+"
+		state="open $slot"
+		acted=1
+	else
+		news="${news}uim-select: the modem refuses the session on the $app application in slot $slot: $out
+"
+		state="refused $slot"
+	fi
+}
+
+# ensure, looking again every 2 s, at most $1 times, while a card is still
+# starting; with $2 also, at most 3 times, while no card is seen, as after
+# the modem told of a change.
+settle() {
+	tries=0
+	patient=1
+	while :; do
+		ensure
+		case $state in
+		starting*) ;;
+		none) if [ -z "${2:-}" ] || [ "$tries" -ge 3 ]; then break; fi ;;
+		*) break ;;
+		esac
+		tries=$((tries + 1))
+		if [ "$tries" -ge "$1" ]; then
+			patient=
+			ensure
+			break
+		fi
+		sleep 2
+	done
+	patient=
+}
+
+describe() {
+	case $state in
+	open*) echo "uim-select: the primary provisioning session is open on slot ${state#open }" ;;
+	none) echo "uim-select: no card with a USIM or SIM application: no session" ;;
+	down) echo "uim-select: the modem's UIM service does not answer on $dev" ;;
+	esac
+}
+
+if [ -z "$watch" ]; then
+	tries=0
+	until look; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 30 ]; then
+			echo "uim-select: the modem's UIM service does not answer on $dev" >&2
+			exit 1
+		fi
+		sleep 2
+	done
+	settle 10
+	printf '%s' "$news"
+	[ -n "$acted" ] || describe
+	case $state in
+	open*) exit 0 ;;
+	esac
+	exit 1
+fi
+
+# The value of a key in mmcli's key-value output ($info).
+value() {
+	printf '%s\n' "$info" | sed -n "s/^$1[[:space:]]*:[[:space:]]*//p" | head -n 1
+}
+
+# After the session opened: ModemManager may have probed the modem in
+# between and failed it for a missing SIM, which it then never looks at
+# again. Seen so twice 2 s apart (not a probe still under way), the modem
+# is inhibited for 2 s: released, ModemManager probes it anew.
+recheck() {
+	command -v mmcli >/dev/null 2>&1 || return 0
+	seen=
+	tries=0
+	while [ "$tries" -lt 20 ]; do
+		sleep 2
+		tries=$((tries + 1))
+		info=$(mmcli -m any -K 2>/dev/null) || { seen=; continue; }
+		case $(value modem.generic.state) in
+		failed) ;;
+		locked | disabled | disabling | enabling | enabled | searching | registered | disconnecting | connecting | connected) return 0 ;;
+		*) seen=; continue ;;
+		esac
+		[ "$(value modem.generic.state-failed-reason)" = sim-missing ] || return 0
+		path=$(value modem.dbus-path)
+		if [ "$seen" != "$path" ]; then
+			seen=$path
+			continue
+		fi
+		echo "uim-select: ModemManager gave up on the modem before the session was open: it probes it again"
+		mmcli -m "$path" --inhibit >/dev/null 2>&1 &
+		pid=$!
+		sleep 2
+		kill "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
+		return 0
+	done
+}
+
+# The slot status monitor, started again on every tick: qmicli's goes deaf
+# when the modem restarts.
+monitor() {
+	if [ -n "$mon" ]; then
+		kill "$mon" 2>/dev/null
+		wait "$mon" 2>/dev/null
+	fi
+	qmicli -d "$dev" --uim-monitor-slot-status >&3 2>/dev/null &
+	mon=$!
+}
+
+report() {
+	if [ "$state" != "$last" ] || [ -n "$acted" ]; then
+		printf '%s' "$news"
+		[ -n "$acted" ] || describe
+		last=$state
+	fi
+	case $state in
+	open*) [ -n "$acted" ] || return 0 ;;
+	*) return 0 ;;
+	esac
+	if [ -x "$here/pdc-select" ]; then
+		# Its activation restarts the modem; it opens the session again.
+		"$here/pdc-select" "$dev"
+		monitor
+		ensure
+		printf '%s' "$news"
+		last=$state
+	fi
+	recheck
+}
+
+run=${RUNTIME_DIRECTORY:-/run/phone-qcom-uim}
+mkdir -p "$run" || exit 1
+rm -f "$run/events"
+mkfifo "$run/events" || exit 1
+exec 3<>"$run/events"
+(while sleep "$poll" && kill -0 "$$" 2>/dev/null; do echo tick; done) >&3 &
+mon='' last='' patient=''
+monitor
+settle 10
+report
+while read -r line <&3; do
+	case $line in
+	tick)
+		monitor
+		ensure
+		;;
+	*"Received slot status indication"*) settle 10 changed ;;
+	*) continue ;;
+	esac
+	report
+done
