@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Where the bootloader keeps the slot (43-phone-partitions.md): RAUC's
+backend rauc-abl over phone-abslot on a GPT disk image, with a model of ABL
+choosing the slot at each boot. What phone-initramfs reads of it
+(slot-abl) is kario's tools/slots_test.py's.
+
+    rauc-abl-test.py
+"""
+import importlib.util
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+QCOM = os.path.join(os.path.dirname(HERE), "meta-kario-qcom", "recipes-bsp", "phone-qcom", "files")
+_spec = importlib.util.spec_from_file_location("abslot_test", os.path.join(HERE, "abslot-test.py"))
+abslot_test = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(abslot_test)
+
+
+SS = 4096
+ACTIVE, SUCCESSFUL, UNBOOTABLE = 0x04, 0x40, 0x80
+
+
+def set_attrs(path, attrs):
+    """Byte 6 of the attributes of the named entries, in both GPTs, CRCs
+    made again: what the bootloader writes."""
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    for lba in (1, struct.unpack_from("<Q", data, SS + 32)[0]):
+        h = lba * SS
+        at, n, size = struct.unpack_from("<QII", data, h + 72)
+        for i in range(n):
+            e = at * SS + i * size
+            name = data[e + 56:e + 128].decode("utf-16-le").rstrip("\0")
+            if name in attrs:
+                data[e + 48 + 6] = attrs[name]
+        struct.pack_into("<I", data, h + 88, zlib.crc32(data[at * SS:at * SS + n * size]) & 0xffffffff)
+        struct.pack_into("<I", data, h + 16, 0)
+        struct.pack_into("<I", data, h + 16, zlib.crc32(data[h:h + 92]) & 0xffffffff)
+    with open(path, "wb") as f:
+        f.write(bytes(data))
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class AblSlots(unittest.TestCase):
+    """RAUC over phone-abslot (rauc-abl) on a GPT disk with boot_a and
+    boot_b, and ABL as we read its source (FindBootableSlot: the active
+    slot boots; one not yet successful spends a try; one with none left is
+    made unbootable and the other slot made active), which a phone has to
+    confirm (39-oneplus-6t.md §14.13)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.tool = os.path.join(cls.tmp, "phone-abslot")
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", cls.tool,
+                        os.path.join(QCOM, "abslot.c")], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=self.tmp)
+        self.disk = os.path.join(self.dir, "disk.img")
+        # As yocto/fajita-flash.sh leaves it: fastboot --set-active=a.
+        abslot_test.make_disk(self.disk, SS, [("boot_a", 0x3f), ("boot_b", 0x3a), ("system_a", 0), ("system_b", 0)])
+        self.cmdline = os.path.join(self.dir, "cmdline")
+        self.abslot = f"{self.tool} --disk {self.disk} --sector-size {SS} --cmdline {self.cmdline}"
+
+    def attrs(self):
+        prim, back = abslot_test.read_gpts(self.disk, SS)
+        self.assertEqual(prim, back)
+        return {s: prim["boot_" + s] >> 48 & 0xff for s in "ab"}
+
+    def boot(self):
+        """ABL picks the slot; phone-initramfs writes the slots as the boot
+        state (the bootloader passes no slot suffix: root= is on the
+        command line, 39-oneplus-6t.md §1)."""
+        a = self.attrs()
+        slot = "a" if a["a"] & ACTIVE else "b"
+        other = "b" if slot == "a" else "a"
+        v = a[slot]
+        if v & UNBOOTABLE or not (v & SUCCESSFUL or v & 0x38):
+            set_attrs(self.disk, {"boot_" + slot: (v | UNBOOTABLE) & ~ACTIVE & ~0x38,
+                                  "boot_" + other: a[other] | ACTIVE | 0x03 | (0 if a[other] & SUCCESSFUL else 0x38)})
+            slot = other
+            v = self.attrs()[slot]
+        if not v & SUCCESSFUL:
+            set_attrs(self.disk, {"boot_" + slot: v - 0x08})
+        with open(self.cmdline, "w") as f:
+            f.write("root=/dev/dm-0 phone.layout=ab\n")
+        out = subprocess.run(self.abslot.split() + ["slots"], capture_output=True, text=True, check=True).stdout
+        with open(os.path.join(self.dir, "boot"), "w") as f:
+            f.write(out)
+        return slot
+
+    def rauc(self, *args):
+        return subprocess.run(["sh", os.path.join(QCOM, "rauc-abl"), *args], capture_output=True, text=True, check=True,
+                              env={"PHONE_SLOTS": self.dir, "PHONE_ABSLOT": self.abslot, "PATH": os.environ["PATH"]}).stdout.strip()
+
+    def state(self):
+        with open(os.path.join(self.dir, "boot")) as f:
+            return f.read()
+
+    def install(self, slot):
+        self.rauc("set-state", slot, "bad")
+        self.rauc("set-primary", slot)
+
+    def test_update_then_healthy(self):
+        self.assertEqual(self.boot(), "a")
+        self.assertEqual(self.rauc("get-current"), "a")
+        self.rauc("set-state", "a", "good")  # phone-ota-good: rauc status mark-good
+        self.assertEqual((self.rauc("get-state", "a"), self.rauc("get-state", "b")), ("good", "bad"))
+        self.install("b")
+        self.assertEqual(self.rauc("get-primary"), "b")
+        # The active flag moved; the slot running is still a.
+        self.assertEqual(self.rauc("get-current"), "a")
+        self.assertEqual(self.state(), "slot=b\ngood=a\ntries=7\nbooted=a\n")
+        self.assertEqual(self.boot(), "b")
+        self.assertEqual(self.state(), "slot=b\ngood=a\ntries=6\nbooted=b\n")
+        self.rauc("set-state", self.rauc("get-current"), "good")
+        self.assertEqual(self.state(), "slot=b\ngood=b\ntries=0\nbooted=b\n")
+        for _ in range(9):
+            self.assertEqual(self.boot(), "b")
+
+    def test_update_that_never_comes_up_rolls_back(self):
+        self.boot()
+        self.rauc("set-state", "a", "good")
+        self.install("b")
+        self.assertEqual([self.boot() for _ in range(7)], ["b"] * 7)  # never marked good
+        self.assertEqual(self.boot(), "a")
+        self.assertEqual(self.rauc("get-state", "b"), "bad")
+        self.assertEqual(self.rauc("get-primary"), "a")
+        self.assertEqual(self.state(), "slot=a\ngood=a\ntries=0\nbooted=a\n")
+        self.assertEqual(self.boot(), "a")
+
+    def test_each_change_is_synced_before_its_rename(self):
+        """The boot state is written whole: a power cut never leaves an
+        empty file, which the Shell and the delta hook (phone-ota's reader)
+        take as slot a, good a until the next change or boot writes it
+        again. sync and mv stand in for a power cut in the slots' directory,
+        as in kario's cmd/phone-ota-delta/durable_test.go: sync takes what it
+        holds as on the disk, mv notes a file renamed there that the last
+        sync did not see as it is."""
+        slots, disk, bin = (os.path.join(self.dir, d) for d in ("slots", "synced", "bin"))
+        torn = os.path.join(self.dir, "torn")
+        os.makedirs(slots)
+        os.makedirs(bin)
+        mv, cp, rm, cmp = (shutil.which(t) for t in ("mv", "cp", "rm", "cmp"))
+        for name, body in {"sync": f"{rm} -rf '{disk}' && {cp} -a '{slots}' '{disk}'\n",
+                           "mv": f"case \"$1\" in '{slots}'/*) {cmp} -s \"$1\" '{disk}'/\"${{1#'{slots}'/}}\" || "
+                                 f"echo \"${{2##*/}}\" >> '{torn}' ;; esac\nexec {mv} \"$@\"\n"}.items():
+            with open(os.path.join(bin, name), "w") as f:
+                f.write("#!/bin/sh\n" + body)
+            os.chmod(os.path.join(bin, name), 0o755)
+        self.boot()
+        shutil.copy(os.path.join(self.dir, "boot"), os.path.join(slots, "boot"))
+        env = {"PHONE_SLOTS": slots, "PHONE_ABSLOT": self.abslot, "PATH": bin + os.pathsep + os.environ["PATH"]}
+        for args in (("set-state", "a", "good"), ("set-state", "b", "bad"), ("set-primary", "b")):
+            subprocess.run(["sh", os.path.join(QCOM, "rauc-abl"), *args], check=True, capture_output=True, env=env)
+        with open(os.path.join(slots, "boot")) as f:
+            self.assertEqual(f.read(), "slot=b\ngood=a\ntries=7\nbooted=a\n")
+        if os.path.exists(torn):
+            with open(torn) as f:
+                self.fail("renamed before it was synced: " + " ".join(f.read().split()))
+
+    def test_a_slot_marked_bad_before_it_is_written(self):
+        self.boot()
+        self.rauc("set-state", "a", "good")
+        self.rauc("set-state", "b", "bad")
+        self.assertEqual(self.attrs()["b"] & UNBOOTABLE, UNBOOTABLE)
+        self.assertEqual(self.rauc("get-primary"), "a")
+        self.assertEqual(self.boot(), "a")  # an install cut short: b is never booted
+
+
+if __name__ == "__main__":
+    unittest.main()
