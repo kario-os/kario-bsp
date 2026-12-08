@@ -1,0 +1,221 @@
+From: The Kario authors
+Subject: [PATCH] power: reset: qcom-pon: Log the PMIC's power-on and power-off reasons
+
+The PMIC's power-on block records why it last powered on (PON_REASON1:
+a hard reset, an SMPL, the power key, a charger...), whether a warm
+reset started this boot (WARM_RESET_REASON1/2) and why it last powered
+off (POFF_REASON1/2; on gen2 peripherals PON_OFF_REASON says whether
+POFF_REASON1, FAULT_REASON1/2 or S3_RESET_REASON holds the cause). No
+mainline driver reads them, so after a reset without a shutdown user
+space cannot tell the power key held to its S2 reset, the SoC dropping
+PS_HOLD (its watchdog, the firmware) and a power loss apart.
+
+Read them once at probe and log them in one line: the registers as
+read, then whether the boot is warm and the names of the set bits:
+
+  qcom-pon c440000.spmi:pmic@0:pon@800: PON reasons: subtype=0x04
+  pon_reason1=0x01 warm_reset_reason1=0x00 off_reason=0x80
+  poff_reason1=0x80 fault_reason1=0x00 fault_reason2=0x00
+  s3_reset_reason=0x00 (cold; on: hard-reset; off: kpdpwr)
+
+(one line in the log). The offsets, the subtypes that select the gen1
+or gen2 layout, PON_OFF_REASON's three bits, the warm test (gen1:
+WARM_RESET_REASON1 non-zero or WARM_RESET_REASON2's TFT bit; gen2:
+WARM_RESET_REASON1 non-zero) and every bit's name are those of
+Qualcomm's downstream qpnp-power-on driver (msm-4.9 as OnePlus ships it
+for the 6 and 6T, drivers/input/misc/qpnp-power-on.c: the PON_OFFSET()
+registers, qpnp_pon_reason[], qpnp_poff_reason[] and
+read_gen2_pon_off_reason()); no public document gives them. The warm
+reset reasons' bits have no names there and are left as numbers, as
+are the bits downstream marks N/A. Other subtypes (the gen3 PON_HLOS
+and PON_PBS of PMK8350) log nothing. A register that cannot be read
+leaves a "not read" line; the probe goes on either way. Nothing is
+written.
+
+Not sent upstream before the registers are checked on a phone.
+
+Upstream-Status: Pending
+---
+ drivers/power/reset/qcom-pon.c | 157 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 157 insertions(+)
+
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -19,6 +19,58 @@
+ 
+ #define NO_REASON_SHIFT			0
+ 
++#define PON_PERPH_SUBTYPE		0x05
++#define  PON_SUBTYPE_PRIMARY		0x01
++#define  PON_SUBTYPE_SECONDARY		0x02
++#define  PON_SUBTYPE_1REG		0x03
++#define  PON_SUBTYPE_GEN2_PRIMARY	0x04
++#define  PON_SUBTYPE_GEN2_SECONDARY	0x05
++
++/*
++ * The reason registers where Qualcomm's downstream qpnp-power-on driver
++ * reads them: gen1 (and 1REG) peripherals at 0x08-0x0d, gen2 at 0xc0 and
++ * up, where PON_OFF_REASON says which of the power-off, fault and S3
++ * reset reasons holds the cause.
++ */
++#define PON_GEN1_PON_REASON1		0x08
++#define PON_GEN1_WARM_RESET_REASON1	0x0a
++#define PON_GEN1_WARM_RESET_REASON2	0x0b
++#define  PON_GEN1_WARM_RESET_TFT	BIT(4)
++#define PON_GEN1_POFF_REASON1		0x0c
++#define PON_GEN1_POFF_REASON2		0x0d
++
++#define PON_GEN2_PON_REASON1		0xc0
++#define PON_GEN2_WARM_RESET_REASON1	0xc2
++#define PON_GEN2_POFF_REASON1		0xc5
++#define PON_GEN2_OFF_REASON		0xc7
++#define  PON_GEN2_POFF_SEQ		BIT(7)
++#define  PON_GEN2_FAULT_SEQ		BIT(6)
++#define  PON_GEN2_S3_RESET_SEQ		BIT(5)
++#define PON_GEN2_FAULT_REASON1		0xc8
++#define PON_GEN2_FAULT_REASON2		0xc9
++#define PON_GEN2_S3_RESET_REASON	0xca
++
++/* The bits downstream names; the others are left unnamed. */
++static const char * const qcom_pon_on_names[8] = {
++	"hard-reset", "smpl", "rtc", "dc", "usb", "pon1", "cbl", "kpd",
++};
++
++/* POFF_REASON1, then gen1's POFF_REASON2. */
++static const char * const qcom_pon_poff_names[16] = {
++	"soft", "ps-hold", "pmic-wd", "gp1", "gp2", "kpdpwr-and-resin", "resin", "kpdpwr",
++	[11] = "charger", "tft", "uvlo", "otst3", "stage3",
++};
++
++/* Gen2's FAULT_REASON1, then FAULT_REASON2. */
++static const char * const qcom_pon_fault_names[16] = {
++	"gp-fault0", "gp-fault1", "gp-fault2", "gp-fault3", "mbg-fault", "ovlo", "uvlo", "avdd-rb",
++	[11] = "fault-n", "pbs-watchdog", "pbs-nack", "restart-pon", "otst3",
++};
++
++static const char * const qcom_pon_s3_names[8] = {
++	[4] = "s3-fault-n", "s3-pbs-watchdog", "s3-pbs-nack", "s3-kpdpwr-andor-resin",
++};
++
+ struct qcom_pon {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+@@ -27,6 +79,109 @@
+ 	long reason_shift;
+ };
+ 
++static int qcom_pon_read(struct qcom_pon *pon, unsigned int reg, unsigned int *val)
++{
++	return regmap_read(pon->regmap, pon->baseaddr + reg, val);
++}
++
++static int qcom_pon_names(char *buf, size_t size, const char * const *names,
++			  unsigned int n, unsigned int bits, int len)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++)
++		if ((bits & BIT(i)) && names[i])
++			len += scnprintf(buf + len, size - len, "%s%s",
++					 len ? "," : "", names[i]);
++	return len;
++}
++
++/*
++ * Logs once, in one line, what the PMIC recorded of how the boot before
++ * ended: the reason registers as read, then whether a warm reset started
++ * this boot and the names of the power-on and power-off reasons' bits.
++ * Nothing else reads them; user space finds the line by "PON reasons:".
++ */
++static void qcom_pon_log_reasons(struct qcom_pon *pon)
++{
++	unsigned int subtype, on, wr1, wr2 = 0, off = 0, poff1, poff2 = 0;
++	unsigned int fault1 = 0, fault2 = 0, s3 = 0;
++	char regs[192], on_names[64], off_names[256];
++	bool gen2, warm;
++	int len, error;
++
++	error = qcom_pon_read(pon, PON_PERPH_SUBTYPE, &subtype);
++	if (error)
++		goto unread;
++
++	switch (subtype) {
++	case PON_SUBTYPE_PRIMARY:
++	case PON_SUBTYPE_SECONDARY:
++	case PON_SUBTYPE_1REG:
++		gen2 = false;
++		break;
++	case PON_SUBTYPE_GEN2_PRIMARY:
++	case PON_SUBTYPE_GEN2_SECONDARY:
++		gen2 = true;
++		break;
++	default:
++		return;
++	}
++
++	if (gen2)
++		error = qcom_pon_read(pon, PON_GEN2_PON_REASON1, &on) ?:
++			qcom_pon_read(pon, PON_GEN2_WARM_RESET_REASON1, &wr1) ?:
++			qcom_pon_read(pon, PON_GEN2_OFF_REASON, &off) ?:
++			qcom_pon_read(pon, PON_GEN2_POFF_REASON1, &poff1) ?:
++			qcom_pon_read(pon, PON_GEN2_FAULT_REASON1, &fault1) ?:
++			qcom_pon_read(pon, PON_GEN2_FAULT_REASON2, &fault2) ?:
++			qcom_pon_read(pon, PON_GEN2_S3_RESET_REASON, &s3);
++	else
++		error = qcom_pon_read(pon, PON_GEN1_PON_REASON1, &on) ?:
++			qcom_pon_read(pon, PON_GEN1_WARM_RESET_REASON1, &wr1) ?:
++			qcom_pon_read(pon, PON_GEN1_WARM_RESET_REASON2, &wr2) ?:
++			qcom_pon_read(pon, PON_GEN1_POFF_REASON1, &poff1) ?:
++			qcom_pon_read(pon, PON_GEN1_POFF_REASON2, &poff2);
++	if (error)
++		goto unread;
++
++	if (gen2) {
++		scnprintf(regs, sizeof(regs),
++			  "subtype=0x%02x pon_reason1=0x%02x warm_reset_reason1=0x%02x off_reason=0x%02x poff_reason1=0x%02x fault_reason1=0x%02x fault_reason2=0x%02x s3_reset_reason=0x%02x",
++			  subtype, on, wr1, off, poff1, fault1, fault2, s3);
++		warm = wr1;
++		len = 0;
++		if (off & PON_GEN2_POFF_SEQ)
++			len = qcom_pon_names(off_names, sizeof(off_names),
++					     qcom_pon_poff_names, 8, poff1, len);
++		if (off & PON_GEN2_FAULT_SEQ)
++			len = qcom_pon_names(off_names, sizeof(off_names),
++					     qcom_pon_fault_names, 16,
++					     fault1 | fault2 << 8, len);
++		if (off & PON_GEN2_S3_RESET_SEQ)
++			len = qcom_pon_names(off_names, sizeof(off_names),
++					     qcom_pon_s3_names, 8, s3, len);
++	} else {
++		scnprintf(regs, sizeof(regs),
++			  "subtype=0x%02x pon_reason1=0x%02x warm_reset_reason1=0x%02x warm_reset_reason2=0x%02x poff_reason1=0x%02x poff_reason2=0x%02x",
++			  subtype, on, wr1, wr2, poff1, poff2);
++		warm = wr1 || (wr2 & PON_GEN1_WARM_RESET_TFT);
++		len = qcom_pon_names(off_names, sizeof(off_names),
++				     qcom_pon_poff_names, 16, poff1 | poff2 << 8, 0);
++	}
++	if (!len)
++		strscpy(off_names, "none", sizeof(off_names));
++	if (!qcom_pon_names(on_names, sizeof(on_names), qcom_pon_on_names, 8, on, 0))
++		strscpy(on_names, "none", sizeof(on_names));
++
++	dev_info(pon->dev, "PON reasons: %s (%s; on: %s; off: %s)\n",
++		 regs, warm ? "warm" : "cold", on_names, off_names);
++	return;
++
++unread:
++	dev_warn(pon->dev, "PON reasons: not read: %d\n", error);
++}
++
+ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
+ 				    unsigned int magic)
+ {
+@@ -67,6 +222,8 @@
+ 	if (error)
+ 		return error;
+ 
++	qcom_pon_log_reasons(pon);
++
+ 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
+ 
+ 	if (reason_shift != NO_REASON_SHIFT) {

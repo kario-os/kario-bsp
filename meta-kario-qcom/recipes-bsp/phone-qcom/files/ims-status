@@ -1,0 +1,48 @@
+#!/bin/sh
+# Prints the modem's IMS (VoLTE) registration for phone-telephonyd
+# (telephonyd/src/ims.hpp): registered, registering, not-registered or
+# limited-registered, as QMI's IMS application service (IMSA) reports it.
+# Exits 1 with why when the modem does not say; telephonyd kills it after
+# 10 s (the phone's busybox has no timeout).
+#
+# IMSA answers an IMSA client only once the client has bound itself to a
+# subscription (0, the first SIM's); before that every request is refused
+# with InvalidOperation. qmicli does one request per run, and over QRTR a
+# client lives as long as its socket: the two runs go through qmi-proxy,
+# whose socket for the modem stays open while ModemManager (which talks
+# to the modem through it too) runs, and the second run releases the
+# client the first kept.
+#
+#   ims-status [qrtr://<node>]
+set -u
+dev=${1:-qrtr://0}
+
+# fail <qmicli's output>: its error line, or its first.
+fail() {
+	why=$(printf '%s\n' "$1" | sed -n '/^error/{p;q;}')
+	[ -n "$why" ] || why=$(printf '%s\n' "$1" | sed -n '/./{p;q;}')
+	echo "ims-status: $why" >&2
+	exit 1
+}
+
+bound=0
+out=$(qmicli -p -d "$dev" --client-no-release-cid --imsa-bind=0 2>&1) || bound=1
+cid=$(printf '%s\n' "$out" | sed -n "s/^[[:space:]]*CID: '\([0-9]*\)'.*/\1/p" | head -n 1)
+if [ "$bound" != 0 ]; then
+	[ -n "$cid" ] && qmicli -p -d "$dev" --client-cid="$cid" --imsa-noop >/dev/null 2>&1
+	fail "$out"
+fi
+[ -n "$cid" ] || fail "error: qmicli bound an IMSA client but kept none"
+if ! out=$(qmicli -p -d "$dev" --client-cid="$cid" --imsa-get-ims-registration-status 2>&1); then
+	fail "$out"
+fi
+state=$(printf '%s\n' "$out" | sed -n "s/^[[:space:]]*Status: '\([a-z-]*\)'.*/\1/p" | head -n 1)
+case $state in
+registered | registering | not-registered | limited-registered)
+	echo "$state"
+	;;
+*)
+	echo "ims-status: no registration status in the modem's answer" >&2
+	exit 1
+	;;
+esac

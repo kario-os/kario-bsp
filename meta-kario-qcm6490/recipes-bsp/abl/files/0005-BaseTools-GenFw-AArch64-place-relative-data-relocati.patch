@@ -1,0 +1,55 @@
+From 2de83ad1e2f6cd438e40da9fe43d5761254e58c3 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 7 Dec 2026 03:03:17 +0800
+Subject: [PATCH 5/5] BaseTools/GenFw: AArch64 place-relative data relocations
+ need no fixup
+
+clang 13 and later turn switch lookup tables of pointers into tables of
+32-bit offsets from the table (R_AARCH64_PREL32) when the code is
+position independent, and GenFw stopped on them ("unsupported ELF
+EM_AARCH64 relocation 0x105"). Like the place-relative instructions
+GenFw already knows, R_AARCH64_PREL64, PREL32 and PREL16 need no fixup
+in the PE/COFF image once the offsets between sections are kept, which
+WriteSections64 () checks for them as for the others; later edk2 treats
+them the same way.
+
+Upstream-Status: Inappropriate [the tag's old BaseTools; later edk2 has its own fix]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ BaseTools/Source/C/GenFw/Elf64Convert.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/BaseTools/Source/C/GenFw/Elf64Convert.c b/BaseTools/Source/C/GenFw/Elf64Convert.c
+index c5a238f..9e98a30 100644
+--- a/BaseTools/Source/C/GenFw/Elf64Convert.c
++++ b/BaseTools/Source/C/GenFw/Elf64Convert.c
+@@ -792,6 +792,9 @@ WriteSections64 (
+           case R_AARCH64_LD_PREL_LO19:
+           case R_AARCH64_CALL26:
+           case R_AARCH64_JUMP26:
++          case R_AARCH64_PREL64:
++          case R_AARCH64_PREL32:
++          case R_AARCH64_PREL16:
+             //
+             // The GCC toolchains (i.e., binutils) may corrupt section relative
+             // relocations when emitting relocation sections into fully linked
+@@ -894,6 +897,16 @@ WriteRelocations64 (
+             case R_AARCH64_JUMP26:
+               break;
+ 
++            //
++            // Place-relative data, as clang's relative lookup tables: like
++            // the instructions above, no fixup once WriteSections64 () has
++            // checked the offsets between sections are kept.
++            //
++            case R_AARCH64_PREL64:
++            case R_AARCH64_PREL32:
++            case R_AARCH64_PREL16:
++              break;
++
+             case R_AARCH64_ADR_PREL_PG_HI21:
+             case R_AARCH64_ADD_ABS_LO12_NC:
+             case R_AARCH64_LDST8_ABS_LO12_NC:
+-- 
+2.43.7
+

@@ -1,0 +1,223 @@
+From ae179c8b208f11798e17eb665dc8f645e55d0d4d Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 7 Dec 2026 02:37:01 +0800
+Subject: [PATCH 4/4] QcomModulePkg: rescue boots and the command line by
+ Kario's rules
+
+Kario boots no recovery image: a recovery reboot reason (the PMIC's),
+misc's boot-recovery or the recovery key at power-on boots the current
+slot as usual with kario.rescue=1, for the initramfs's rescue mode;
+misc's command is cleared once taken, so the next boot is normal again.
+
+The kernel's command line takes Kario's words in place of ABL's slot
+suffix: androidboot.slot_suffix, androidboot.verifiedbootstate,
+kario.factory=1 while misc's record does not say shipped, kario.rescue=1
+(libavb's androidboot.vbmeta.* words, the digest among them, stay
+libavb's). Kario's initramfs finds and mounts the root itself: no
+rootwait ro init= and no skip_initramfs.
+
+Upstream-Status: Inappropriate [Kario's boot rules]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ .../Application/LinuxLoader/LinuxLoader.c     | 15 ++++
+ QcomModulePkg/Include/Library/KarioAbl.h      |  5 +-
+ QcomModulePkg/Library/BootLib/UpdateCmdLine.c | 75 +++++++++----------
+ QcomModulePkg/Library/avb/VerifiedBoot.c      |  6 +-
+ 4 files changed, 57 insertions(+), 44 deletions(-)
+
+diff --git a/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c b/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+index a8b594a..f38e18a 100755
+--- a/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
++++ b/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+@@ -40,6 +40,7 @@
+ #include <FastbootLib/FastbootMain.h>
+ #include <Library/DeviceInfo.h>
+ #include <Library/DrawUI.h>
++#include <Library/KarioAbl.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/PartitionTableUpdate.h>
+ #include <Library/ShutdownServices.h>
+@@ -173,6 +174,7 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+ 
+   UINT32 BootReason = NORMAL_MODE;
+   UINT32 KeyPressed = SCAN_NULL;
++  CHAR8 BcbCommand[KARIO_BCB_COMMAND_SIZE];
+   /* MultiSlot Boot */
+   BOOLEAN MultiSlotBoot;
+ 
+@@ -286,6 +288,19 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
+   if (Status != EFI_SUCCESS)
+     DEBUG ((EFI_D_VERBOSE, "RecoveryInit failed ignore: %r\n", Status));
+ 
++  /* Kario boots no recovery image (kario docs/43 §8.8.1): a recovery
++   * reboot reason, misc's boot-recovery or the recovery key boots the
++   * current slot as usual, with kario.rescue=1 for the initramfs's rescue
++   * mode; misc's command is cleared once taken, so the next boot is
++   * normal again. */
++  KarioBcbCommand (BcbCommand, sizeof (BcbCommand));
++  KarioSetRescue (KarioRescue (BootReason == RECOVERY_MODE, BcbCommand,
++                               KeyPressed == SCAN_UP));
++  if (KarioRescue (FALSE, BcbCommand, FALSE) &&
++      KarioClearBcb () != EFI_SUCCESS)
++    DEBUG ((EFI_D_ERROR, "Kario: clearing misc's boot-recovery failed\n"));
++  BootIntoRecovery = FALSE;
++
+   /* Populate board data required for fastboot, dtb selection and cmd line */
+   Status = BoardInit ();
+   if (Status != EFI_SUCCESS) {
+diff --git a/QcomModulePkg/Include/Library/KarioAbl.h b/QcomModulePkg/Include/Library/KarioAbl.h
+index 1f64fec..b390661 100644
+--- a/QcomModulePkg/Include/Library/KarioAbl.h
++++ b/QcomModulePkg/Include/Library/KarioAbl.h
+@@ -19,7 +19,10 @@ EFI_STATUS
+ KarioShip (VOID);
+ 
+ /* misc's bootloader message command, NUL-terminated, into Command (at
+- * least 33 bytes); an empty string when misc cannot be read. */
++ * least KARIO_BCB_COMMAND_SIZE bytes); an empty string when misc cannot be
++ * read. */
++#define KARIO_BCB_COMMAND_SIZE 33
++
+ VOID
+ KarioBcbCommand (CHAR8 *Command, UINTN Size);
+ 
+diff --git a/QcomModulePkg/Library/BootLib/UpdateCmdLine.c b/QcomModulePkg/Library/BootLib/UpdateCmdLine.c
+index 39605cf..a35de6b 100644
+--- a/QcomModulePkg/Library/BootLib/UpdateCmdLine.c
++++ b/QcomModulePkg/Library/BootLib/UpdateCmdLine.c
+@@ -45,6 +45,7 @@
+ #include <DeviceInfo.h>
+ #include "UpdateCmdLine.h"
+ #include "Recovery.h"
++#include <Library/KarioAbl.h>
+ #include "LECmdLine.h"
+ 
+ STATIC CONST CHAR8 *DynamicBootDeviceCmdLine =
+@@ -83,6 +84,32 @@ STATIC CHAR8 *FstabSuffixDefault = "default";
+ #define MAX_SOFTSKU_IDX_STR 23
+ STATIC CHAR8 *SoftSkuIdxStr = " socinfo.softsku_idx=";
+ 
++/* Kario's words in place of ABL's slot suffix (KarioCmdLine): the slot,
++ * the boot state, kario.factory=1 and kario.rescue=1, as Kario's rules
++ * put them. */
++STATIC CHAR8 KarioWords[KARIO_CMDLINE_MAX + 1];
++
++STATIC EFI_STATUS
++KarioWordsUpdate (VOID)
++{
++  Slot Current = GetCurrentSlotSuffix ();
++  CHAR8 SlotLetter = '\0';
++  INTN Len;
++
++  if (Current.Suffix[0] == L'_')
++    SlotLetter = (CHAR8)Current.Suffix[1];
++  KarioWords[0] = ' ';
++  Len = KarioCmdLine (KarioWords + 1, sizeof (KarioWords) - 1, SlotLetter,
++                      KarioBootColorOf (), KarioShipped (), KarioIsRescue ());
++  if (Len < 0) {
++    KarioWords[0] = '\0';
++    DEBUG ((EFI_D_ERROR, "Kario: no command line for slot %s\n",
++            Current.Suffix));
++    return EFI_SECURITY_VIOLATION;
++  }
++  return EFI_SUCCESS;
++}
++
+ EFI_STATUS
+ TargetPauseForBatteryCharge (BOOLEAN *BatteryStatus)
+ {
+@@ -497,33 +524,12 @@ UpdateCmdLineParams (UpdateCmdLineParamList *Param,
+       Src = Param->SystemdSlotEnv;
+       AsciiStrCatS (Dst, MaxCmdLineLen, Src);
+     } else {
+-      Src = Param->AndroidSlotSuffix;
+-      AsciiStrCatS (Dst, MaxCmdLineLen, Src);
+-      Src = Param->SlotSuffixAscii;
+-      AsciiStrCatS (Dst, MaxCmdLineLen, Src);
++      AsciiStrCatS (Dst, MaxCmdLineLen, KarioWords);
+     }
+   }
+ 
+-  if ((IsBuildAsSystemRootImage () &&
+-      !Param->MultiSlotBoot) ||
+-      (Param->MultiSlotBoot &&
+-      !IsBootDevImage ())) {
+-
+-       /* Skip Initramfs*/
+-       if (!IsDynamicPartitionSupport () &&
+-           !Param->Recovery) {
+-         Src = Param->SkipRamFs;
+-         AsciiStrCatS (Dst, MaxCmdLineLen, Src);
+-       }
+-
+-     /* Add root command line */
+-     Src = Param->RootCmdLine;
+-     AsciiStrCatS (Dst, MaxCmdLineLen, Src);
+-
+-     /* Add init value*/
+-     Src = Param->InitCmdline;
+-     AsciiStrCatS (Dst, MaxCmdLineLen, Src);
+-   }
++  /* Kario's initramfs finds and mounts the root itself: no root=, init=
++   * or skip_initramfs (kario docs/43 §8.8.1). */
+ 
+   if (Param->DtboIdxStr != NULL) {
+     Src = Param->DtboIdxStr;
+@@ -692,23 +698,16 @@ UpdateCmdLine (CONST CHAR8 *CmdLine,
+     if (IsSystemdBootslotEnabled ()) {
+       CmdLineLen += AsciiStrLen (SystemdSlotEnv);
+     } else {
+-    /* Add additional length for slot suffix */
+-      CmdLineLen += AsciiStrLen (AndroidSlotSuffix) + MAX_SLOT_SUFFIX_SZ;
++      Status = KarioWordsUpdate ();
++      if (Status != EFI_SUCCESS) {
++        if (BootDevBuf != NULL)
++          FreePool (BootDevBuf);
++        return Status;
++      }
++      CmdLineLen += AsciiStrLen (KarioWords);
+     }
+   }
+ 
+-  if ((IsBuildAsSystemRootImage () &&
+-      !MultiSlotBoot) ||
+-      (MultiSlotBoot &&
+-      !IsBootDevImage ())) {
+-    CmdLineLen += AsciiStrLen (RootCmdLine);
+-    CmdLineLen += AsciiStrLen (InitCmdline);
+-
+-       if (!IsDynamicPartitionSupport () &&
+-           !Recovery)
+-         CmdLineLen += AsciiStrLen (SkipRamFs);
+-  }
+-
+   GetDisplayCmdline ();
+   CmdLineLen += AsciiStrLen (DisplayCmdLine);
+ 
+diff --git a/QcomModulePkg/Library/avb/VerifiedBoot.c b/QcomModulePkg/Library/avb/VerifiedBoot.c
+index ce7972c..993f4f4 100644
+--- a/QcomModulePkg/Library/avb/VerifiedBoot.c
++++ b/QcomModulePkg/Library/avb/VerifiedBoot.c
+@@ -70,7 +70,6 @@
+ #include <Library/LEOEMCertificate.h>
+ 
+ STATIC CONST CHAR8 *VerityMode = " androidboot.veritymode=";
+-STATIC CONST CHAR8 *VerifiedState = " androidboot.verifiedbootstate=";
+ STATIC CONST CHAR8 *KeymasterLoadState = " androidboot.keymaster=1";
+ STATIC CONST CHAR8 *DmVerityCmd = " root=/dev/dm-0 dm=\"system none ro,0 1 "
+                                     "android-verity";
+@@ -153,10 +152,7 @@ AppendVBCommonCmdLine (BootInfo *Info)
+ {
+   EFI_STATUS Status = EFI_SUCCESS;
+ 
+-  if (Info->VbIntf->Revision >= QCOM_VERIFIEDBOOT_PROTOCOL_REVISION) {
+-    GUARD (AppendVBCmdLine (Info, VerifiedState));
+-    GUARD (AppendVBCmdLine (Info, VbSn[Info->BootState].name));
+-  }
++  /* androidboot.verifiedbootstate is among Kario's words (UpdateCmdLine). */
+   GUARD (AppendVBCmdLine (Info, KeymasterLoadState));
+   GUARD (AppendVBCmdLine (Info, Space));
+   return EFI_SUCCESS;
+-- 
+2.43.7
+

@@ -1,0 +1,47 @@
+From: The Kario authors
+Subject: [PATCH] arm64: dts: qcom: sdm845: Describe the download mode register
+
+qcom_scm sets the boot firmware's download mode (the crash dump mode)
+as download_mode= asks, off by default: at probe, and off again at a
+clean shutdown. It writes the TCSR register qcom,dload-mode names, or
+makes the legacy SCM call where TrustZone has it. sdm845's device tree
+names no register, so on a phone whose firmware has the dump mode on, a
+panic's restart (panic=) or a watchdog's reset stops in the "QUALCOMM
+CrashDump Mode" screen instead of booting again, and ramoops' record of
+the crash is read only after someone holds the power key; a dump, when
+one is wanted, cannot be asked for either.
+
+The register is TCSR_BOOT_MISC_DETECT at 0x1fd3000: the vendor kernel
+(msm-4.9, as OnePlus ships it for the 6 and 6T) names it
+"tcsr-boot-misc-detect" in its sdm845.dtsi and writes the dump mode
+there through scm_io_write() when TrustZone lacks the SCM call. It is
+offset 0x13000 in the TCSR block at 0x1fc0000, as on msm8996, sm8250
+and sc7280. Describe the block and point qcom,dload-mode at it.
+
+Upstream-Status: Pending
+---
+ arch/arm64/boot/dts/qcom/sdm845.dtsi | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+--- a/arch/arm64/boot/dts/qcom/sdm845.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845.dtsi
+@@ -363,6 +363,7 @@
+ 	firmware {
+ 		scm {
+ 			compatible = "qcom,scm-sdm845", "qcom,scm";
++			qcom,dload-mode = <&tcsr_regs_2 0x13000>;
+ 		};
+ 	};
+ 
+@@ -2836,6 +2837,11 @@
+ 			reg = <0 0x01f60000 0 0x20000>;
+ 		};
+ 
++		tcsr_regs_2: syscon@1fc0000 {
++			compatible = "qcom,sdm845-tcsr", "syscon";
++			reg = <0 0x01fc0000 0 0x30000>;
++		};
++
+ 		tlmm: pinctrl@3400000 {
+ 			compatible = "qcom,sdm845-pinctrl";
+ 			reg = <0 0x03400000 0 0xc00000>;
