@@ -1,0 +1,36 @@
+# CI for kario-bsp (README.md). It runs for pull requests and by hand only,
+# never on a schedule: make test against kario's dev, where changes land
+# first, or the branch given by hand (its scripts/yocto-check.py and
+# tools/sku.py), with the C compiler, shellcheck and sgdisk the tests use.
+name: bsp
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      kario:
+        description: kario's branch or commit to test against
+        default: dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bsp-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: kario-os/kario
+          ref: ${{ inputs.kario || 'dev' }}
+          path: kario
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y shellcheck gdisk
+      - name: The layers' rules, the ABL's and the glue's tests, yocto-check and the SKUs' machine checks
+        run: make test KARIO=kario

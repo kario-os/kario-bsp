@@ -1,0 +1,23 @@
+[Unit]
+Description=Activate the modem's configuration for the SIM's carrier
+# The home network is read from the SIM through its session: without a
+# SIM (phone-qcom-uim failed) this does not run and holds nothing back;
+# phone-qcom-uim-watch runs pdc-select for a SIM inserted later.
+# Activating a configuration restarts the modem, so before ModemManager.
+Requires=phone-qcom-uim.service
+After=phone-qcom-uim.service
+Before=ModemManager.service
+
+[Service]
+Type=oneshot
+# Asked once: before ModemManager the 6T's modem never told the SIM's home
+# network (four boots of images 008 and 009 asked ten times, 2 s apart),
+# which held ModemManager, and calls, back 18 s at every boot for nothing.
+ExecStart=/usr/libexec/phone-qcom/pdc-select --tries 1 qrtr://0
+StateDirectory=phone-qcom
+# The SIM read, the list, the activation, the modem's restart and the
+# SIM's session opened again, each waited for.
+TimeoutStartSec=240
+
+[Install]
+WantedBy=multi-user.target
