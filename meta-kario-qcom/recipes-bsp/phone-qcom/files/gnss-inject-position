@@ -1,0 +1,35 @@
+#!/bin/sh
+# Gives the modem's GNSS engine a rough position (assisted GNSS), from
+# kario's Shell: the network location's, while the modem's receiver
+# searches without a fix (kario's 24-sku-framework.md §8.8), so the engine
+# looks for the satellites above the phone. qmicli tells the engine the
+# position is good to 1000 m whatever it is given, so a less precise one
+# is refused (exit 3) rather than stated as better than it is; a bad
+# argument exits 2, a modem that does not take it 1, each with why.
+#
+#   gnss-inject-position <latitude> <longitude> <accuracy_m> [qrtr://<node>]
+set -u
+usage() {
+	echo "usage: gnss-inject-position <latitude> <longitude> <accuracy_m> [qrtr://<node>]" >&2
+	exit 2
+}
+[ $# -ge 3 ] && [ $# -le 4 ] || usage
+lat=$1 lon=$2 acc=$3 dev=${4:-qrtr://0}
+for n in "$lat" "$lon" "$acc"; do
+	printf '%s\n' "$n" | grep -Eq '^-?[0-9]+(\.[0-9]+)?$' || usage
+done
+awk -v lat="$lat" -v lon="$lon" -v acc="$acc" \
+	'BEGIN { exit !(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && acc > 0) }' || usage
+if awk -v acc="$acc" 'BEGIN { exit !(acc > 1000) }'; then
+	echo "gnss-inject-position: a position good to ${acc} m is less precise than the 1000 m the engine is told" >&2
+	exit 3
+fi
+
+out=$(qmicli -d "$dev" --loc-inject-position-latitude="$lat" --loc-inject-position-longitude="$lon" 2>&1)
+status=$?
+if [ "$status" != 0 ] || ! printf '%s\n' "$out" | grep -q '^Successfully inject position'; then
+	why=$(printf '%s\n' "$out" | sed -n '/^error/{p;q;}')
+	[ -n "$why" ] || why=$(printf '%s\n' "$out" | sed -n '/./{p;q;}')
+	echo "gnss-inject-position: ${why:-qmicli said nothing}" >&2
+	exit 1
+fi
