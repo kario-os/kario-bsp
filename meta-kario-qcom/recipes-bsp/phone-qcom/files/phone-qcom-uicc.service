@@ -1,0 +1,17 @@
+[Unit]
+Description=The SIM's logical channels for phone-telephonyd (the SIM as a secure element)
+# Started by phone-qcom-uicc.socket at telephonyd's first channel; it exits
+# once telephonyd has let go of its last (30 s after it closed). The
+# modem's UIM service answers once the modem is up.
+Requires=phone-qcom-uicc.socket
+After=phone-qcom-uicc.socket phone-qcom-uim.service ModemManager.service
+
+[Service]
+ExecStart=/usr/libexec/phone-qcom/phone-qcom-uicc qrtr://0
+# ModemManager's qmi-proxy is the one it uses. With ModemManager not
+# running, libqmi starts one here, which ModemManager may then be using
+# when this exits: it is left running.
+KillMode=process
+# As phone-nfcd, whose reader SIM1 it serves: apps go before it (kario's
+# docs/17 §5.6).
+OOMScoreAdjust=-200

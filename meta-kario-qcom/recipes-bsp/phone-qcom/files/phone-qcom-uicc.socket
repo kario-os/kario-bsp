@@ -1,0 +1,11 @@
+[Unit]
+Description=The SIM's logical channels for phone-telephonyd (the SIM as a secure element)
+
+[Socket]
+# Where kario's phone-telephonyd looks for it (--run-dir's uicc.sock):
+# root's alone, as telephonyd runs.
+ListenStream=/run/phone/uicc.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

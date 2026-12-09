@@ -1,0 +1,20 @@
+[Unit]
+Description=Keep the SIM's provisioning session open as cards come and go
+# After the session's opening at boot and the carrier's configuration,
+# found a SIM or not, so as not to change the session beside them.
+After=phone-qcom-uim.service phone-qcom-pdc.service
+
+[Service]
+ExecStart=/usr/libexec/phone-qcom/uim-select --watch qrtr://0
+RuntimeDirectory=phone-qcom-uim
+# pdc-select's, run for a SIM inserted while the phone runs.
+StateDirectory=phone-qcom
+Restart=always
+RestartSec=5
+# Without the SIM's session no calls: the kernel's OOM killer takes every
+# app and other service before it, as kario's telephonyd (kario's docs/17
+# §5.6).
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

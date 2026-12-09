@@ -1,0 +1,690 @@
+From 2dc7e51e7c3ff83faaa030781aac696d69915a5f Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 7 Dec 2026 02:25:52 +0800
+Subject: [PATCH 1/4] QcomModulePkg: Kario's bootloader rules in a library of
+ their own
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+KarioBootPolicyLib builds kario's boot/policy module (kario_bootpolicy.c
+and kario_bootpolicy.h, MIT, copied in from a kario checkout before the
+build) with a <string.h> shim, and hands it ABL's state in UEFI's types
+(KarioBootPolicyLib.h). BootLib's KarioAbl.c reads and writes what the
+rules need on the device: Kario's record in misc (the shipped flag),
+misc's bootloader message, the data wipe on a change of the lock state,
+and what the boot path decided for the command line (KarioAbl.h).
+
+Nothing calls them yet; the following patches do, at ABL's decision
+points (kario docs/43 §8.8.4).
+
+Upstream-Status: Inappropriate [Kario's boot rules]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ QcomModulePkg/Include/Library/KarioAbl.h      |  48 +++++
+ .../Include/Library/KarioBootPolicyLib.h      |  99 ++++++++++
+ QcomModulePkg/Library/BootLib/BootLib.inf     |   2 +
+ QcomModulePkg/Library/BootLib/KarioAbl.c      | 183 ++++++++++++++++++
+ .../KarioBootPolicyLib/KarioBootPolicyLib.inf |  34 ++++
+ .../Library/KarioBootPolicyLib/KarioPolicy.c  | 134 +++++++++++++
+ .../Library/KarioBootPolicyLib/KarioString.c  |  48 +++++
+ .../Library/KarioBootPolicyLib/string.h       |  26 +++
+ QcomModulePkg/QcomModulePkg.dsc               |   1 +
+ 9 files changed, 575 insertions(+)
+ create mode 100644 QcomModulePkg/Include/Library/KarioAbl.h
+ create mode 100644 QcomModulePkg/Include/Library/KarioBootPolicyLib.h
+ create mode 100644 QcomModulePkg/Library/BootLib/KarioAbl.c
+ create mode 100644 QcomModulePkg/Library/KarioBootPolicyLib/KarioBootPolicyLib.inf
+ create mode 100644 QcomModulePkg/Library/KarioBootPolicyLib/KarioPolicy.c
+ create mode 100644 QcomModulePkg/Library/KarioBootPolicyLib/KarioString.c
+ create mode 100644 QcomModulePkg/Library/KarioBootPolicyLib/string.h
+
+diff --git a/QcomModulePkg/Include/Library/KarioAbl.h b/QcomModulePkg/Include/Library/KarioAbl.h
+new file mode 100644
+index 0000000..a96bcb1
+--- /dev/null
++++ b/QcomModulePkg/Include/Library/KarioAbl.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ *
++ * What Kario's rules (KarioBootPolicyLib.h) need from the device: its
++ * record in misc, misc's bootloader message, the data wipe on a change of
++ * the lock state, and what the boot path decided, for the command line. */
++#ifndef __KARIO_ABL_H__
++#define __KARIO_ABL_H__
++
++#include <Uefi.h>
++#include <Library/KarioBootPolicyLib.h>
++
++/* Whether Kario's record in misc says shipped; read once, a record that
++ * cannot be read is not shipped. */
++BOOLEAN
++KarioShipped (VOID);
++
++/* Writes the record saying shipped (fastboot's KarioShipCommand ()). */
++EFI_STATUS
++KarioShip (VOID);
++
++/* misc's bootloader message command, NUL-terminated, into Command (at
++ * least 33 bytes); an empty string when misc cannot be read. */
++VOID
++KarioBcbCommand (CHAR8 *Command, UINTN Size);
++
++/* Clears misc's bootloader message command once it has been taken. */
++EFI_STATUS
++KarioClearBcb (VOID);
++
++/* Erases userdata, and metadata where the phone has one. */
++EFI_STATUS
++KarioWipeData (VOID);
++
++/* What the boot path decided: rescue mode, and the boot state verified
++ * boot gave (orange when verified boot did not run). */
++VOID
++KarioSetRescue (BOOLEAN Rescue);
++
++BOOLEAN
++KarioIsRescue (VOID);
++
++VOID
++KarioSetBootColor (KARIO_COLOR Color);
++
++KARIO_COLOR
++KarioBootColorOf (VOID);
++
++#endif
+diff --git a/QcomModulePkg/Include/Library/KarioBootPolicyLib.h b/QcomModulePkg/Include/Library/KarioBootPolicyLib.h
+new file mode 100644
+index 0000000..bfaaefc
+--- /dev/null
++++ b/QcomModulePkg/Include/Library/KarioBootPolicyLib.h
+@@ -0,0 +1,99 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ *
++ * Kario's bootloader rules at ABL's decision points. The decisions are
++ * kario's boot/policy module's (kario docs/43 §8.8.4), the same the
++ * emulator's U-Boot takes; this library hands it ABL's state. KarioAbl.h
++ * has what reads and writes the device for it. */
++#ifndef __KARIO_BOOT_POLICY_LIB_H__
++#define __KARIO_BOOT_POLICY_LIB_H__
++
++#include <Uefi.h>
++
++/* Kario's record in misc (the shipped flag): KARIO_RECORD_SIZE bytes at
++ * KARIO_RECORD_OFFSET, in the vendor space after AOSP's bootloader
++ * message. */
++#define KARIO_RECORD_OFFSET 4096
++#define KARIO_RECORD_SIZE 16
++
++/* The longest command line words KarioCmdLine writes, NUL included. */
++#define KARIO_CMDLINE_MAX 256
++
++typedef enum {
++  KARIO_FB_REFUSE, /* answer FAIL with the reason */
++  KARIO_FB_RUN,    /* run the command */
++  KARIO_FB_WIPE,   /* a change of the lock state: wipe the data first */
++} KARIO_FASTBOOT;
++
++typedef enum {
++  KARIO_GREEN,
++  KARIO_YELLOW,
++  KARIO_ORANGE,
++  KARIO_RED,
++} KARIO_COLOR;
++
++typedef struct {
++  BOOLEAN Unlocked;
++  BOOLEAN UnlockAllowed; /* frp's bit */
++  BOOLEAN Shipped;       /* Kario's record in misc */
++} KARIO_DEVICE;
++
++/* Cmd as fastboot sent it; *Why gets the reason of a refusal. */
++KARIO_FASTBOOT
++KarioFastboot (CONST KARIO_DEVICE *Device, CONST CHAR8 *Cmd, CONST CHAR8 **Why);
++
++/* The factory's last command, which only sets the shipped flag. */
++CONST CHAR8 *
++KarioShipCommand (VOID);
++
++/* Block is frp's last block, Len its size. */
++BOOLEAN
++KarioFrpAllowsUnlock (CONST UINT8 *Block, UINTN Len);
++
++/* Verified: libavb returned AVB_SLOT_VERIFY_RESULT_OK; CustomKey: vbmeta's
++ * key is the owner's avb_custom_key. *WaitSeconds and *PowerOff, when not
++ * NULL, get how long the warning stays and whether the phone powers off
++ * after it. */
++KARIO_COLOR
++KarioBootColor (BOOLEAN Unlocked,
++                BOOLEAN Verified,
++                BOOLEAN CustomKey,
++                UINT32 *WaitSeconds,
++                BOOLEAN *PowerOff);
++
++/* The rollback index to store for a location (never lower than Stored). */
++UINT64
++KarioRollbackNext (BOOLEAN Unlocked,
++                   BOOLEAN Verified,
++                   BOOLEAN CustomKey,
++                   BOOLEAN Successful,
++                   BOOLEAN Unbootable,
++                   UINT64 Stored,
++                   UINT64 Image);
++
++/* RecoveryReason: the PMIC's reboot reason was recovery; BcbCommand: misc's
++ * bootloader message command (NUL-terminated) or NULL; KeyHeld: the
++ * recovery key at power-on. */
++BOOLEAN
++KarioRescue (BOOLEAN RecoveryReason, CONST CHAR8 *BcbCommand, BOOLEAN KeyHeld);
++
++/* The words for the kernel's command line (androidboot.slot_suffix,
++ * androidboot.verifiedbootstate, kario.factory=1, kario.rescue=1), space
++ * separated, into Buf; their length, or -1 for a red state, a slot other
++ * than a or b, or a Buf too small. libavb's androidboot.vbmeta.* words
++ * (the digest among them) are libavb's. */
++INTN
++KarioCmdLine (CHAR8 *Buf,
++              UINTN Size,
++              CHAR8 Slot,
++              KARIO_COLOR Color,
++              BOOLEAN Shipped,
++              BOOLEAN Rescue);
++
++/* Buf holds Len bytes of misc from KARIO_RECORD_OFFSET. */
++BOOLEAN
++KarioRecordShipped (CONST UINT8 *Buf, UINTN Len);
++
++EFI_STATUS
++KarioRecordShip (UINT8 *Buf, UINTN Len);
++
++#endif
+diff --git a/QcomModulePkg/Library/BootLib/BootLib.inf b/QcomModulePkg/Library/BootLib/BootLib.inf
+index f3de06a..fcb7ca3 100755
+--- a/QcomModulePkg/Library/BootLib/BootLib.inf
++++ b/QcomModulePkg/Library/BootLib/BootLib.inf
+@@ -74,6 +74,7 @@
+ 	HypervisorMvCalls.c
+ 	FdtRw.c
+ 	ThreadStack.c
++	KarioAbl.c
+ 
+ [Packages]
+ 	ArmPkg/ArmPkg.dec
+@@ -101,6 +102,7 @@
+ 	StackCanary
+ 	AvbLib
+ 	UbsanLib
++	KarioBootPolicyLib
+ 
+ [Guids]
+ 	gEfiFileInfoGuid
+diff --git a/QcomModulePkg/Library/BootLib/KarioAbl.c b/QcomModulePkg/Library/BootLib/KarioAbl.c
+new file mode 100644
+index 0000000..3dbf5ad
+--- /dev/null
++++ b/QcomModulePkg/Library/BootLib/KarioAbl.c
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ *
++ * KarioAbl.h: Kario's state on the device. */
++#include "AutoGen.h"
++#include <Library/BaseMemoryLib.h>
++#include <Library/BootLinux.h>
++#include <Library/DebugLib.h>
++#include <Library/KarioAbl.h>
++#include <Library/LinuxLoaderLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/Recovery.h>
++
++STATIC BOOLEAN Rescue;
++STATIC KARIO_COLOR BootColor = KARIO_ORANGE;
++STATIC BOOLEAN ShippedRead;
++STATIC BOOLEAN Shipped;
++
++/* misc from its start through Kario's record, in whole pages: a partial
++ * block written back would be padded with zeros. */
++STATIC UINT32
++KarioMiscSpan (VOID)
++{
++  UINT32 PageSize = 0;
++
++  GetPageSize (&PageSize);
++  if (PageSize == 0)
++    PageSize = KARIO_RECORD_OFFSET;
++  return ROUND_TO_PAGE (KARIO_RECORD_OFFSET + KARIO_RECORD_SIZE, PageSize - 1);
++}
++
++STATIC EFI_STATUS
++KarioReadMisc (UINT8 **Buf, UINT32 *Span)
++{
++  EFI_GUID Ptype = gEfiMiscPartitionGuid;
++
++  *Span = KarioMiscSpan ();
++  return ReadFromPartition (&Ptype, (VOID **)Buf, *Span);
++}
++
++STATIC EFI_STATUS
++KarioWriteMisc (UINT8 *Buf, UINT32 Span)
++{
++  EFI_GUID Ptype = gEfiMiscPartitionGuid;
++
++  return WriteToPartition (&Ptype, Buf, Span);
++}
++
++BOOLEAN
++KarioShipped (VOID)
++{
++  UINT8 *Buf = NULL;
++  UINT32 Span;
++
++  if (ShippedRead)
++    return Shipped;
++  ShippedRead = TRUE;
++  if (KarioReadMisc (&Buf, &Span) != EFI_SUCCESS || Buf == NULL) {
++    DEBUG ((EFI_D_ERROR, "Kario: misc unreadable, not shipped\n"));
++    return Shipped;
++  }
++  Shipped = KarioRecordShipped (Buf + KARIO_RECORD_OFFSET, KARIO_RECORD_SIZE);
++  FreePool (Buf);
++  return Shipped;
++}
++
++EFI_STATUS
++KarioShip (VOID)
++{
++  EFI_STATUS Status;
++  UINT8 *Buf = NULL;
++  UINT32 Span;
++
++  Status = KarioReadMisc (&Buf, &Span);
++  if (Status != EFI_SUCCESS || Buf == NULL)
++    return Status != EFI_SUCCESS ? Status : EFI_LOAD_ERROR;
++  Status = KarioRecordShip (Buf + KARIO_RECORD_OFFSET, KARIO_RECORD_SIZE);
++  if (Status == EFI_SUCCESS)
++    Status = KarioWriteMisc (Buf, Span);
++  FreePool (Buf);
++  if (Status == EFI_SUCCESS) {
++    Shipped = TRUE;
++    ShippedRead = TRUE;
++  }
++  return Status;
++}
++
++VOID
++KarioBcbCommand (CHAR8 *Command, UINTN Size)
++{
++  struct RecoveryMessage *Msg = NULL;
++  UINT8 *Buf = NULL;
++  UINT32 Span;
++
++  if (Command == NULL || Size == 0)
++    return;
++  Command[0] = '\0';
++  if (Size <= sizeof (Msg->command))
++    return;
++  if (KarioReadMisc (&Buf, &Span) != EFI_SUCCESS || Buf == NULL)
++    return;
++  Msg = (struct RecoveryMessage *)Buf;
++  CopyMem (Command, Msg->command, sizeof (Msg->command));
++  Command[sizeof (Msg->command)] = '\0';
++  FreePool (Buf);
++}
++
++EFI_STATUS
++KarioClearBcb (VOID)
++{
++  EFI_STATUS Status;
++  struct RecoveryMessage *Msg = NULL;
++  UINT8 *Buf = NULL;
++  UINT32 Span;
++
++  Status = KarioReadMisc (&Buf, &Span);
++  if (Status != EFI_SUCCESS || Buf == NULL)
++    return Status != EFI_SUCCESS ? Status : EFI_LOAD_ERROR;
++  Msg = (struct RecoveryMessage *)Buf;
++  SetMem (Msg->command, sizeof (Msg->command), 0);
++  Status = KarioWriteMisc (Buf, Span);
++  FreePool (Buf);
++  return Status;
++}
++
++STATIC EFI_STATUS
++KarioErase (CHAR16 *Name, BOOLEAN Required)
++{
++  EFI_STATUS Status;
++  PartiSelectFilter HandleFilter = {0};
++  HandleInfo HandleInfoList[1];
++  UINT32 MaxHandles = ARRAY_SIZE (HandleInfoList);
++  UINT32 BlkIOAttrib = BLK_IO_SEL_PARTITIONED_GPT |
++                       BLK_IO_SEL_MEDIA_TYPE_NON_REMOVABLE |
++                       BLK_IO_SEL_MATCH_PARTITION_LABEL;
++
++  HandleFilter.PartitionLabel = Name;
++  Status = GetBlkIOHandles (BlkIOAttrib, &HandleFilter, HandleInfoList,
++                            &MaxHandles);
++  if (Status != EFI_SUCCESS)
++    return Status;
++  if (MaxHandles == 0)
++    return Required ? EFI_NOT_FOUND : EFI_SUCCESS;
++  if (MaxHandles != 1)
++    return EFI_LOAD_ERROR;
++  Status = ErasePartition (HandleInfoList[0].BlkIo, HandleInfoList[0].Handle);
++  DEBUG ((EFI_D_INFO, "Kario: erase %s: %r\n", Name, Status));
++  return Status;
++}
++
++EFI_STATUS
++KarioWipeData (VOID)
++{
++  EFI_STATUS Status;
++
++  Status = KarioErase ((CHAR16 *)L"userdata", TRUE);
++  if (Status != EFI_SUCCESS)
++    return Status;
++  return KarioErase ((CHAR16 *)L"metadata", FALSE);
++}
++
++VOID
++KarioSetRescue (BOOLEAN Value)
++{
++  Rescue = Value;
++}
++
++BOOLEAN
++KarioIsRescue (VOID)
++{
++  return Rescue;
++}
++
++VOID
++KarioSetBootColor (KARIO_COLOR Color)
++{
++  BootColor = Color;
++}
++
++KARIO_COLOR
++KarioBootColorOf (VOID)
++{
++  return BootColor;
++}
+diff --git a/QcomModulePkg/Library/KarioBootPolicyLib/KarioBootPolicyLib.inf b/QcomModulePkg/Library/KarioBootPolicyLib/KarioBootPolicyLib.inf
+new file mode 100644
+index 0000000..6409889
+--- /dev/null
++++ b/QcomModulePkg/Library/KarioBootPolicyLib/KarioBootPolicyLib.inf
+@@ -0,0 +1,34 @@
++# Kario's bootloader rules (kario's boot/policy, MIT): the build copies
++# kario_bootpolicy.c and kario_bootpolicy.h here from a kario checkout
++# (the recipe's do_configure, abl-build.sh prepare); KarioPolicy.c hands
++# them ABL's state in UEFI's types.
++#
++# SPDX-License-Identifier: BSD-3-Clause
++
++[Defines]
++	INF_VERSION                    = 0x00010005
++	BASE_NAME                      = KarioBootPolicyLib
++	FILE_GUID                      = 83fc1b92-8ed1-4df5-b44b-e94db9fe1c3f
++	MODULE_TYPE                    = BASE
++	VERSION_STRING                 = 1.0
++	LIBRARY_CLASS                  = KarioBootPolicyLib
++
++# The rules module is plain C99: freestanding, its <string.h> is the shim
++# in this directory.
++[BuildOptions]
++	GCC:*_*_*_CC_FLAGS = -ffreestanding
++
++[Sources]
++	kario_bootpolicy.c
++	kario_bootpolicy.h
++	string.h
++	KarioString.c
++	KarioPolicy.c
++
++[Packages]
++	MdePkg/MdePkg.dec
++	QcomModulePkg/QcomModulePkg.dec
++
++[LibraryClasses]
++	BaseLib
++	BaseMemoryLib
+diff --git a/QcomModulePkg/Library/KarioBootPolicyLib/KarioPolicy.c b/QcomModulePkg/Library/KarioBootPolicyLib/KarioPolicy.c
+new file mode 100644
+index 0000000..2024cab
+--- /dev/null
++++ b/QcomModulePkg/Library/KarioBootPolicyLib/KarioPolicy.c
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ *
++ * KarioBootPolicyLib.h's functions: ABL's state handed to kario's rules
++ * module in its own types, its answers handed back. */
++#include <Library/KarioBootPolicyLib.h>
++
++#include "kario_bootpolicy.h"
++
++#define KARIO_ASSERT_SAME(a, b) typedef char KarioSame_##a[((int)(a) == (int)(b)) ? 1 : -1]
++KARIO_ASSERT_SAME (KARIO_RECORD_OFFSET, KBP_RECORD_OFFSET);
++KARIO_ASSERT_SAME (KARIO_RECORD_SIZE, KBP_RECORD_SIZE);
++KARIO_ASSERT_SAME (KARIO_FB_REFUSE, KBP_FB_REFUSE);
++KARIO_ASSERT_SAME (KARIO_FB_RUN, KBP_FB_RUN);
++KARIO_ASSERT_SAME (KARIO_FB_WIPE, KBP_FB_WIPE);
++KARIO_ASSERT_SAME (KARIO_GREEN, KBP_GREEN);
++KARIO_ASSERT_SAME (KARIO_YELLOW, KBP_YELLOW);
++KARIO_ASSERT_SAME (KARIO_ORANGE, KBP_ORANGE);
++KARIO_ASSERT_SAME (KARIO_RED, KBP_RED);
++
++STATIC struct kbp_device
++KarioKbpDevice (CONST KARIO_DEVICE *Device)
++{
++  struct kbp_device D;
++
++  D.unlocked = Device->Unlocked ? 1 : 0;
++  D.unlock_allowed = Device->UnlockAllowed ? 1 : 0;
++  D.shipped = Device->Shipped ? 1 : 0;
++  return D;
++}
++
++KARIO_FASTBOOT
++KarioFastboot (CONST KARIO_DEVICE *Device, CONST CHAR8 *Cmd, CONST CHAR8 **Why)
++{
++  struct kbp_device D;
++
++  if (Device == NULL) {
++    if (Why != NULL)
++      *Why = "no device state";
++    return KARIO_FB_REFUSE;
++  }
++  D = KarioKbpDevice (Device);
++  return (KARIO_FASTBOOT)kbp_fastboot (&D, Cmd, Why);
++}
++
++CONST CHAR8 *
++KarioShipCommand (VOID)
++{
++  return KBP_SHIP_COMMAND;
++}
++
++BOOLEAN
++KarioFrpAllowsUnlock (CONST UINT8 *Block, UINTN Len)
++{
++  return kbp_frp_allows_unlock (Block, Len) ? TRUE : FALSE;
++}
++
++KARIO_COLOR
++KarioBootColor (BOOLEAN Unlocked,
++                BOOLEAN Verified,
++                BOOLEAN CustomKey,
++                UINT32 *WaitSeconds,
++                BOOLEAN *PowerOff)
++{
++  struct kbp_device D = {0};
++  struct kbp_verdict V;
++  struct kbp_state S;
++
++  D.unlocked = Unlocked ? 1 : 0;
++  V.verified = Verified ? 1 : 0;
++  V.custom_key = CustomKey ? 1 : 0;
++  S = kbp_boot_state (&D, &V);
++  if (WaitSeconds != NULL)
++    *WaitSeconds = S.wait_s;
++  if (PowerOff != NULL)
++    *PowerOff = S.action == KBP_WARN_THEN_POWER_OFF;
++  return (KARIO_COLOR)S.color;
++}
++
++UINT64
++KarioRollbackNext (BOOLEAN Unlocked,
++                   BOOLEAN Verified,
++                   BOOLEAN CustomKey,
++                   BOOLEAN Successful,
++                   BOOLEAN Unbootable,
++                   UINT64 Stored,
++                   UINT64 Image)
++{
++  struct kbp_device D = {0};
++  struct kbp_verdict V;
++  struct kbp_slot S;
++
++  D.unlocked = Unlocked ? 1 : 0;
++  V.verified = Verified ? 1 : 0;
++  V.custom_key = CustomKey ? 1 : 0;
++  S.successful = Successful ? 1 : 0;
++  S.unbootable = Unbootable ? 1 : 0;
++  return kbp_rollback_next (&D, &V, &S, Stored, Image);
++}
++
++BOOLEAN
++KarioRescue (BOOLEAN RecoveryReason, CONST CHAR8 *BcbCommand, BOOLEAN KeyHeld)
++{
++  return kbp_rescue (RecoveryReason ? KBP_REASON_RECOVERY : KBP_REASON_NONE,
++                     BcbCommand, KeyHeld ? 1 : 0) ? TRUE : FALSE;
++}
++
++INTN
++KarioCmdLine (CHAR8 *Buf,
++              UINTN Size,
++              CHAR8 Slot,
++              KARIO_COLOR Color,
++              BOOLEAN Shipped,
++              BOOLEAN Rescue)
++{
++  struct kbp_boot B = {0};
++
++  B.slot = Slot;
++  B.color = (enum kbp_color)Color;
++  B.shipped = Shipped ? 1 : 0;
++  B.rescue = Rescue ? 1 : 0;
++  return kbp_cmdline (Buf, Size, &B);
++}
++
++BOOLEAN
++KarioRecordShipped (CONST UINT8 *Buf, UINTN Len)
++{
++  return kbp_record_shipped (Buf, Len) ? TRUE : FALSE;
++}
++
++EFI_STATUS
++KarioRecordShip (UINT8 *Buf, UINTN Len)
++{
++  return kbp_record_ship (Buf, Len) == 0 ? EFI_SUCCESS : EFI_BUFFER_TOO_SMALL;
++}
+diff --git a/QcomModulePkg/Library/KarioBootPolicyLib/KarioString.c b/QcomModulePkg/Library/KarioBootPolicyLib/KarioString.c
+new file mode 100644
+index 0000000..0758bb0
+--- /dev/null
++++ b/QcomModulePkg/Library/KarioBootPolicyLib/KarioString.c
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ *
++ * string.h's functions for Kario's rules module. The comparisons are
++ * written out: BaseLib's AsciiStrnCmp asserts on its arguments' whole
++ * length, and misc's bootloader message need not be NUL-terminated. */
++#include <Library/BaseMemoryLib.h>
++
++#include "string.h"
++
++size_t KarioStrLen (const char *s)
++{
++  size_t n = 0;
++
++  while (s[n] != '\0')
++    n++;
++  return n;
++}
++
++int KarioStrnCmp (const char *a, const char *b, size_t n)
++{
++  for (; n > 0; a++, b++, n--) {
++    if (*a != *b)
++      return (unsigned char)*a - (unsigned char)*b;
++    if (*a == '\0')
++      return 0;
++  }
++  return 0;
++}
++
++int KarioStrCmp (const char *a, const char *b)
++{
++  return KarioStrnCmp (a, b, (size_t)-1);
++}
++
++int KarioMemCmp (const void *a, const void *b, size_t n)
++{
++  return n ? (int)CompareMem (a, b, n) : 0;
++}
++
++void *KarioMemCpy (void *dst, const void *src, size_t n)
++{
++  return CopyMem (dst, src, n);
++}
++
++void *KarioMemSet (void *dst, int c, size_t n)
++{
++  return SetMem (dst, n, (UINT8)c);
++}
+diff --git a/QcomModulePkg/Library/KarioBootPolicyLib/string.h b/QcomModulePkg/Library/KarioBootPolicyLib/string.h
+new file mode 100644
+index 0000000..1cfc609
+--- /dev/null
++++ b/QcomModulePkg/Library/KarioBootPolicyLib/string.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: BSD-3-Clause
++ *
++ * The <string.h> of Kario's rules module (kario_bootpolicy.c): ABL has no
++ * C library, so the six functions it uses are KarioString.c's, under
++ * names of their own (ArmPkg's CompilerIntrinsicsLib already defines
++ * memcpy and memset for the compiler). */
++#ifndef KARIO_ABL_STRING_H
++#define KARIO_ABL_STRING_H
++
++#include <stddef.h>
++
++size_t KarioStrLen (const char *s);
++int KarioStrCmp (const char *a, const char *b);
++int KarioStrnCmp (const char *a, const char *b, size_t n);
++int KarioMemCmp (const void *a, const void *b, size_t n);
++void *KarioMemCpy (void *dst, const void *src, size_t n);
++void *KarioMemSet (void *dst, int c, size_t n);
++
++#define strlen KarioStrLen
++#define strcmp KarioStrCmp
++#define strncmp KarioStrnCmp
++#define memcmp KarioMemCmp
++#define memcpy KarioMemCpy
++#define memset KarioMemSet
++
++#endif
+diff --git a/QcomModulePkg/QcomModulePkg.dsc b/QcomModulePkg/QcomModulePkg.dsc
+index a3f4781..1147fbc 100644
+--- a/QcomModulePkg/QcomModulePkg.dsc
++++ b/QcomModulePkg/QcomModulePkg.dsc
+@@ -77,6 +77,7 @@
+   UefiDriverEntryPoint|MdePkg/Library/UefiDriverEntryPoint/UefiDriverEntryPoint.inf
+   PerformanceLib|MdeModulePkg/Library/DxePerformanceLib/DxePerformanceLib.inf
+   AvbLib|QcomModulePkg/Library/avb/AvbLib.inf
++  KarioBootPolicyLib|QcomModulePkg/Library/KarioBootPolicyLib/KarioBootPolicyLib.inf
+ 
+ [LibraryClasses.ARM]
+   ArmLib|ArmPkg/Library/ArmLib/ArmV7/ArmV7Lib.inf
+-- 
+2.43.7
+

@@ -1,0 +1,5 @@
+# `make uicc-check`: tests/uicc-test.py with libqmi-glib 1.36 (Debian 13's),
+# for build hosts whose libqmi is older or has no headers.
+FROM docker.io/library/debian:trixie
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libqmi-glib-dev python3 \
+    && rm -rf /var/lib/apt/lists/*

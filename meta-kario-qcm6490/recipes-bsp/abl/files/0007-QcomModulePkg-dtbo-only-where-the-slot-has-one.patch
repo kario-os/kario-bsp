@@ -1,0 +1,176 @@
+From 8acd75c57e997856052929b10f10b68a9401093e Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 7 Dec 2026 06:37:00 +0800
+Subject: [PATCH 7/8] QcomModulePkg: dtbo only where the slot has one
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Kario's partition table has no dtbo (kario docs/43 §8.8.3), and ABL
+requested it on every boot and refused to boot when fewer images loaded
+than it requested. dtbo is now requested only where the booting slot
+has a dtbo partition.
+
+The images of a slot are the ones its signed vbmeta describes: a dtbo
+the vbmeta describes is still required, also where the (unsigned)
+partition table lost it; one it does not describe libavb neither loads
+nor verifies, and the boot goes on without it, as it already did where
+ABL found no valid dtbo image. Whatever is loaded is verified as before.
+
+ABL requests no other image Kario leaves out: vendor_boot only for boot
+image headers from version 3 (which keep their device tree there),
+recovery only when BootIntoRecovery is set, which Kario's rescue boots
+clear (they boot the slot's boot image), init_boot not at all.
+
+Upstream-Status: Inappropriate [Kario's partition table]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ QcomModulePkg/Library/avb/VerifiedBoot.c | 94 ++++++++++++++++++++++--
+ 1 file changed, 87 insertions(+), 7 deletions(-)
+
+diff --git a/QcomModulePkg/Library/avb/VerifiedBoot.c b/QcomModulePkg/Library/avb/VerifiedBoot.c
+index 993f4f4..cf540f0 100644
+--- a/QcomModulePkg/Library/avb/VerifiedBoot.c
++++ b/QcomModulePkg/Library/avb/VerifiedBoot.c
+@@ -1086,6 +1086,63 @@ IsValidPartition (Slot *Slot, CONST CHAR16 *Name)
+           FALSE : TRUE;
+ }
+ 
++/* dtbo is requested only where the booting slot has one: Kario's
++ * partition table has none (kario docs/43 §8.8.3). */
++STATIC BOOLEAN
++KarioSlotHasDtbo (BOOLEAN MultiSlotBoot)
++{
++  Slot CurrentSlot;
++
++  if (!MultiSlotBoot) {
++    return IsValidPartition (NULL, L"dtbo");
++  }
++  CurrentSlot = GetCurrentSlotSuffix ();
++  return IsValidPartition (&CurrentSlot, L"dtbo");
++}
++
++typedef struct {
++  CONST CHAR8 *Name;
++  BOOLEAN Found;
++} KarioDescribedImage;
++
++STATIC bool
++KarioFindHashDescriptor (const AvbDescriptor *Descriptor, void *UserData)
++{
++  KarioDescribedImage *Image = UserData;
++  AvbDescriptor Desc;
++  AvbHashDescriptor Hash;
++
++  if (!avb_descriptor_validate_and_byteswap (Descriptor, &Desc) ||
++      Desc.tag != AVB_DESCRIPTOR_TAG_HASH ||
++      !avb_hash_descriptor_validate_and_byteswap (
++          (const AvbHashDescriptor *)Descriptor, &Hash)) {
++    return true;
++  }
++  if (Hash.partition_name_len == AsciiStrLen (Image->Name) &&
++      avb_memcmp ((const uint8_t *)Descriptor + sizeof (AvbHashDescriptor),
++                  Image->Name, Hash.partition_name_len) == 0) {
++    Image->Found = TRUE;
++  }
++  return !Image->Found;
++}
++
++/* Whether a vbmeta image of the slot has a hash descriptor for Name: the
++ * images of a slot are the ones its signed vbmeta describes, whatever its
++ * (unsigned) partition table holds. */
++STATIC BOOLEAN
++KarioVbmetaDescribes (CONST AvbSlotVerifyData *SlotData, CONST CHAR8 *Name)
++{
++  KarioDescribedImage Image = {Name, FALSE};
++
++  for (UINTN Index = 0;
++       Index < SlotData->num_vbmeta_images && !Image.Found; Index++) {
++    avb_descriptor_foreach (SlotData->vbmeta_images[Index].vbmeta_data,
++                            SlotData->vbmeta_images[Index].vbmeta_size,
++                            KarioFindHashDescriptor, &Image);
++  }
++  return Image.Found;
++}
++
+ STATIC EFI_STATUS
+ LoadImageAndAuthVB2 (BootInfo *Info)
+ {
+@@ -1101,6 +1158,8 @@ LoadImageAndAuthVB2 (BootInfo *Info)
+   CHAR8 *RequestedPartitionAll[MAX_NUM_REQ_PARTITION] = {NULL};
+   CHAR8 **RequestedPartition = NULL;
+   UINTN NumRequestedPartition = 0;
++  UINTN NumRequiredPartition = 0;
++  BOOLEAN DtboRequested = FALSE;
+   UINT32 ImageHdrSize = BOOT_IMG_MAX_PAGE_SIZE;
+   UINT32 PageSize = 0;
+   UINT32 ImageSizeActual = 0;
+@@ -1211,10 +1270,12 @@ LoadImageAndAuthVB2 (BootInfo *Info)
+     BOOLEAN HeaderVersion = GetHeaderVersion (SlotData, "recovery");
+     DEBUG ( (EFI_D_VERBOSE, "Recovery HeaderVersion %d \n", HeaderVersion));
+ 
+-    if (HeaderVersion == BOOT_HEADER_VERSION_ZERO ||
+-        HeaderVersion >= BOOT_HEADER_VERSION_THREE) {
++    if ((HeaderVersion == BOOT_HEADER_VERSION_ZERO ||
++         HeaderVersion >= BOOT_HEADER_VERSION_THREE) &&
++        KarioSlotHasDtbo (Info->MultiSlotBoot)) {
+        AddRequestedPartition (RequestedPartitionAll, IMG_DTBO);
+        NumRequestedPartition += 1;
++       DtboRequested = TRUE;
+        if (SlotData != NULL) {
+           avb_slot_verify_data_free (SlotData);
+        }
+@@ -1248,8 +1309,11 @@ LoadImageAndAuthVB2 (BootInfo *Info)
+       NumRequestedPartition += 1;
+     }
+ 
+-    AddRequestedPartition (RequestedPartitionAll, IMG_DTBO);
+-    NumRequestedPartition += 1;
++    if (KarioSlotHasDtbo (Info->MultiSlotBoot)) {
++      AddRequestedPartition (RequestedPartitionAll, IMG_DTBO);
++      NumRequestedPartition += 1;
++      DtboRequested = TRUE;
++    }
+ 
+     if (Info->MultiSlotBoot) {
+         CurrentSlot = GetCurrentSlotSuffix ();
+@@ -1290,6 +1354,22 @@ LoadImageAndAuthVB2 (BootInfo *Info)
+     goto out;
+   }
+ 
++  /* A dtbo the signed vbmeta describes is required even where the
++   * partition table lost it; one it does not describe libavb neither
++   * loads nor verifies, and the boot goes on without it. */
++  NumRequiredPartition = NumRequestedPartition;
++  if (KarioVbmetaDescribes (SlotData, "dtbo")) {
++    if (!DtboRequested) {
++      DEBUG ((EFI_D_ERROR, "ERROR: vbmeta describes dtbo, the slot has "
++                           "no dtbo partition\n"));
++      Status = EFI_LOAD_ERROR;
++      Info->BootState = RED;
++      goto out;
++    }
++  } else if (DtboRequested) {
++    NumRequiredPartition -= 1;
++  }
++
+   for (UINTN ReqIndex = 0; ReqIndex < NumRequestedPartition; ReqIndex++) {
+     DEBUG ((EFI_D_VERBOSE, "Requested Partition: %a\n",
+             RequestedPartition[ReqIndex]));
+@@ -1323,10 +1403,10 @@ LoadImageAndAuthVB2 (BootInfo *Info)
+     }
+   }
+ 
+-  if (Info->NumLoadedImages < NumRequestedPartition) {
++  if (Info->NumLoadedImages < NumRequiredPartition) {
+     DEBUG ((EFI_D_ERROR, "ERROR: AvbSlotVerify slot data error: num of "
+-                         "loaded partitions %d, requested %d\n",
+-            Info->NumLoadedImages, NumRequestedPartition));
++                         "loaded partitions %d, required %d\n",
++            Info->NumLoadedImages, NumRequiredPartition));
+     Status = EFI_LOAD_ERROR;
+     goto out;
+   }
+-- 
+2.43.7
+

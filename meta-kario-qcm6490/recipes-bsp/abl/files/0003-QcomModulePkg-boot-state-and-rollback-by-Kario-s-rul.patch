@@ -1,0 +1,222 @@
+From 979a334dd64c8327eb6e3b176d72f441643bf012 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 7 Dec 2026 02:29:23 +0800
+Subject: [PATCH 3/4] QcomModulePkg: boot state and rollback by Kario's rules
+
+The boot state after libavb is Kario's rules': orange unlocked, yellow
+with the owner's avb_custom_key, green with the key built in, red (no
+boot) for a locked device whose verification failed. It still goes to
+QTEE's keymaster with the root of trust (KeyMasterSetRotAndBootState)
+and vbmeta's digest (SetVerifiedBootHash) as before.
+
+A rollback index is raised only on a locked device, for a vbmeta whose
+signature checked out, in a slot marked successful and not unbootable
+(never while a new slot is on trial), and never lowered; the TZ call
+ABL makes before verifying follows the same rule.
+
+Upstream-Status: Inappropriate [Kario's boot rules]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ QcomModulePkg/Include/Library/KarioAbl.h   | 14 +++++++
+ QcomModulePkg/Library/BootLib/KarioAbl.c   | 48 ++++++++++++++++++++++
+ QcomModulePkg/Library/avb/VerifiedBoot.c   | 28 +++++++++----
+ QcomModulePkg/Library/avb/libavb/avb_ops.c | 21 +++++++---
+ 4 files changed, 98 insertions(+), 13 deletions(-)
+
+diff --git a/QcomModulePkg/Include/Library/KarioAbl.h b/QcomModulePkg/Include/Library/KarioAbl.h
+index a96bcb1..1f64fec 100644
+--- a/QcomModulePkg/Include/Library/KarioAbl.h
++++ b/QcomModulePkg/Include/Library/KarioAbl.h
+@@ -31,6 +31,20 @@ KarioClearBcb (VOID);
+ EFI_STATUS
+ KarioWipeData (VOID);
+ 
++/* The rollback index to store for a location of the slot booting:
++ * libavb asks on a locked device, after the vbmeta's signature checked
++ * out (Verified), CustomKey when it is the owner's avb_custom_key. */
++UINT64
++KarioRollbackIndex (BOOLEAN MultiSlot,
++                    BOOLEAN CustomKey,
++                    UINT64 Stored,
++                    UINT64 Image);
++
++/* Whether the rules let this boot raise rollback indexes at all (for the
++ * TZ call ABL makes before verifying). */
++BOOLEAN
++KarioMayRaiseRollback (BOOLEAN MultiSlot);
++
+ /* What the boot path decided: rescue mode, and the boot state verified
+  * boot gave (orange when verified boot did not run). */
+ VOID
+diff --git a/QcomModulePkg/Library/BootLib/KarioAbl.c b/QcomModulePkg/Library/BootLib/KarioAbl.c
+index 3dbf5ad..234599b 100644
+--- a/QcomModulePkg/Library/BootLib/KarioAbl.c
++++ b/QcomModulePkg/Library/BootLib/KarioAbl.c
+@@ -8,6 +8,8 @@
+ #include <Library/KarioAbl.h>
+ #include <Library/LinuxLoaderLib.h>
+ #include <Library/MemoryAllocationLib.h>
++#include <Library/DeviceInfo.h>
++#include <Library/PartitionTableUpdate.h>
+ #include <Library/Recovery.h>
+ 
+ STATIC BOOLEAN Rescue;
+@@ -158,6 +160,52 @@ KarioWipeData (VOID)
+   return KarioErase ((CHAR16 *)L"metadata", FALSE);
+ }
+ 
++/* The booting slot's marks in its boot partition's GPT attributes; a
++ * phone without slots counts as successful (ABL raised always there). */
++STATIC VOID
++KarioSlotMarks (BOOLEAN MultiSlot, BOOLEAN *Successful, BOOLEAN *Unbootable)
++{
++  CHAR16 Name[MAX_GPT_NAME_SIZE] = L"boot";
++  Slot Current;
++  INT32 Index;
++  UINT64 Attributes;
++
++  *Successful = !MultiSlot;
++  *Unbootable = FALSE;
++  if (!MultiSlot)
++    return;
++  Current = GetCurrentSlotSuffix ();
++  StrnCatS (Name, MAX_GPT_NAME_SIZE, Current.Suffix, StrLen (Current.Suffix));
++  Index = GetPartitionIndex (Name);
++  if (Index == INVALID_PTN || Index >= MAX_NUM_PARTITIONS) {
++    *Unbootable = TRUE;
++    return;
++  }
++  Attributes = PtnEntries[Index].PartEntry.Attributes;
++  *Successful = (Attributes & PART_ATT_SUCCESSFUL_VAL) != 0;
++  *Unbootable = (Attributes & PART_ATT_UNBOOTABLE_VAL) != 0;
++}
++
++UINT64
++KarioRollbackIndex (BOOLEAN MultiSlot,
++                    BOOLEAN CustomKey,
++                    UINT64 Stored,
++                    UINT64 Image)
++{
++  BOOLEAN Successful;
++  BOOLEAN Unbootable;
++
++  KarioSlotMarks (MultiSlot, &Successful, &Unbootable);
++  return KarioRollbackNext (IsUnlocked (), TRUE, CustomKey, Successful,
++                            Unbootable, Stored, Image);
++}
++
++BOOLEAN
++KarioMayRaiseRollback (BOOLEAN MultiSlot)
++{
++  return KarioRollbackIndex (MultiSlot, FALSE, 0, 1) == 1;
++}
++
+ VOID
+ KarioSetRescue (BOOLEAN Value)
+ {
+diff --git a/QcomModulePkg/Library/avb/VerifiedBoot.c b/QcomModulePkg/Library/avb/VerifiedBoot.c
+index 251d41c..ce7972c 100644
+--- a/QcomModulePkg/Library/avb/VerifiedBoot.c
++++ b/QcomModulePkg/Library/avb/VerifiedBoot.c
+@@ -59,6 +59,7 @@
+ */
+ 
+ #include "VerifiedBoot.h"
++#include <Library/KarioAbl.h>
+ #include "BootLinux.h"
+ #include "BootImage.h"
+ #include "KeymasterClient.h"
+@@ -1162,7 +1163,7 @@ LoadImageAndAuthVB2 (BootInfo *Info)
+    * the secure environment make the decision on updating rollback version
+    */
+ 
+-  UpdateRollback = avb_should_update_rollback (UserData->IsMultiSlot);
++  UpdateRollback = KarioMayRaiseRollback (UserData->IsMultiSlot);
+   if (UpdateRollback) {
+     Status = UpdateRollbackSyscall ();
+     if (Status != EFI_SUCCESS) {
+@@ -1375,15 +1376,26 @@ LoadImageAndAuthVB2 (BootInfo *Info)
+     goto out;
+   }
+ 
+-  if (AllowVerificationError) {
++  /* The boot state is Kario's rules' (kario docs/43 §8.8.1); a locked
++   * device whose verification failed left above, red. */
++  switch (KarioBootColor (AllowVerificationError,
++                          Result == AVB_SLOT_VERIFY_RESULT_OK,
++                          UserData->IsUserKey, NULL, NULL)) {
++  case KARIO_GREEN:
++    Info->BootState = GREEN;
++    break;
++  case KARIO_YELLOW:
++    Info->BootState = YELLOW;
++    break;
++  case KARIO_ORANGE:
+     Info->BootState = ORANGE;
+-  } else {
+-    if (UserData->IsUserKey) {
+-      Info->BootState = YELLOW;
+-    } else {
+-      Info->BootState = GREEN;
+-    }
++    break;
++  default:
++    Status = EFI_LOAD_ERROR;
++    goto out;
+   }
++  KarioSetBootColor (Info->BootState == GREEN ? KARIO_GREEN :
++                     Info->BootState == YELLOW ? KARIO_YELLOW : KARIO_ORANGE);
+ 
+   /* command line */
+   GUARD_OUT (AppendVBCommonCmdLine (Info));
+diff --git a/QcomModulePkg/Library/avb/libavb/avb_ops.c b/QcomModulePkg/Library/avb/libavb/avb_ops.c
+index fd5c828..2610bd3 100644
+--- a/QcomModulePkg/Library/avb/libavb/avb_ops.c
++++ b/QcomModulePkg/Library/avb/libavb/avb_ops.c
+@@ -55,6 +55,8 @@
+ #include "LinuxLoaderLib.h"
+ #include "OEMPublicKey.h"
+ #include "PartitionTableUpdate.h"
++#include <Library/DeviceInfo.h>
++#include <Library/KarioAbl.h>
+ #include "avb_sysdeps.h"
+ #include "libavb.h"
+ #include <Library/BaseLib.h>
+@@ -456,20 +458,29 @@ AvbIOResult
+ AvbWriteRollbackIndex(AvbOps *Ops, size_t RollbackIndexLocation, uint64_t RollbackIndex)
+ {
+ 	EFI_STATUS Status = EFI_SUCCESS;
+-	BOOLEAN UpdateRollbackIndex = FALSE;
+ 	AvbOpsUserData *UserData = NULL;
++	UINT64 Stored = 0;
++	UINT64 Next;
+ 
+ 	UserData = (AvbOpsUserData *)Ops->user_data;
+ 	DEBUG((EFI_D_VERBOSE,
+ 	       "WriteRollbackIndex Location %d, RollbackIndex %d\n",
+ 	       RollbackIndexLocation, RollbackIndex));
+ 
+-	UpdateRollbackIndex = avb_should_update_rollback(UserData->IsMultiSlot);
+-	if (UpdateRollbackIndex == TRUE) {
++	/* libavb asks only on a locked device, after the vbmeta's signature
++	 * checked out; Kario's rules decide the value (kario docs/43 §8.8.1). */
++	Status = ReadRollbackIndex(RollbackIndexLocation, &Stored);
++	if (Status != EFI_SUCCESS) {
++		DEBUG((EFI_D_ERROR, "ReadRollbackIndex failed! %r\n", Status));
++		return AVB_IO_RESULT_ERROR_IO;
++	}
++	Next = KarioRollbackIndex(UserData->IsMultiSlot, UserData->IsUserKey,
++	                          Stored, RollbackIndex);
++	if (Next != Stored) {
+ 		DEBUG((EFI_D_INFO,
+ 		       "Updating rollback index %d, for location %d\n",
+-		       RollbackIndex, RollbackIndexLocation));
+-		Status = WriteRollbackIndex(RollbackIndexLocation, RollbackIndex);
++		       Next, RollbackIndexLocation));
++		Status = WriteRollbackIndex(RollbackIndexLocation, Next);
+ 		if (Status != EFI_SUCCESS) {
+ 			DEBUG((EFI_D_ERROR, "ReadRollbackIndex failed! %r\n", Status));
+ 			return AVB_IO_RESULT_ERROR_IO;
+-- 
+2.43.7
+
