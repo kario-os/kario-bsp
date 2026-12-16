@@ -1,0 +1,152 @@
+From 34f49cf9de0f24793fbea14df8d581564d2e8e50 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 14 Dec 2026 19:00:00 +0800
+Subject: [PATCH] arm64: dts: qcom: qcm6490-kario-ref: Add the NFC controller
+ and its eSE
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Kario's candybars carry NXP's SN220 (kario's 24-sku-framework.md
+§9.14): an NCI controller on i2c9 at 0x28, and a secure element on
+spi10 that the controller powers. Describe them for NXP's out-of-tree
+drivers, which bind "nxp,sn-nci" and "nxp,p61" (meta-kario-qcm6490's
+nxpnfc): the interrupt on GPIO 89, level high and a wake-up source,
+which the PDC wakes the SoC by; VEN on GPIO 92; no download request
+pin, which the SN220 does without; CLKREQ's GPIO 91 held as an input
+until the schematic says how the controller's clock is requested. The
+eSE's driver finds the controller by its I2C device's name (nxp,nfcc),
+so i2c9 gets an alias and the controller is 9-0028 whatever probes
+first. The pins are free in the carriers' tree and outside the QUP's.
+
+The flip keeps spi10 for its outer display and gets an NFC controller
+only if its structure has room for one.
+
+Upstream-Status: Inappropriate [no binding: NXP's drivers are out of tree]
+---
+ .../arm64/boot/dts/qcom/qcm6490-kario-ref.dts | 67 ++++++++++++++++++-
+ arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi   |  5 +-
+ 2 files changed, 69 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/qcm6490-kario-ref.dts b/arch/arm64/boot/dts/qcom/qcm6490-kario-ref.dts
+index 98242d1..48c4e21 100644
+--- a/arch/arm64/boot/dts/qcom/qcm6490-kario-ref.dts
++++ b/arch/arm64/boot/dts/qcom/qcm6490-kario-ref.dts
+@@ -6,7 +6,8 @@
+  * Kario's QCM6490 reference candybars (the T9 and the QWERTY phone). The
+  * WCD9370 is as Qualcomm's QCM6490 IDP wires it, on the sound card's codec
+  * DMA ports: the bottom microphone on AMIC1, the headset's on AMIC2, the
+- * earpiece on EAR.
++ * earpiece on EAR. NXP's SN220 is the NFC controller, on i2c9, with its
++ * secure element on spi10.
+  */
+ 
+ /dts-v1/;
+@@ -17,6 +18,11 @@
+ 	model = "Kario QCM6490 reference phone";
+ 	compatible = "kario,qcm6490-ref", "qcom,qcm6490";
+ 
++	aliases {
++		/* The NFC controller is 9-0028, the name the eSE's nxp,nfcc gives */
++		i2c9 = &i2c9;
++	};
++
+ 	wcd9370: audio-codec-0 {
+ 		compatible = "qcom,wcd9370-codec";
+ 
+@@ -90,6 +96,30 @@
+ 			   <GCC_WPSS_AHB_BDG_MST_CLK>, <GCC_WPSS_RSCP_CLK>;
+ };
+ 
++&i2c9 {
++	/*
++	 * NXP's SN220 for NXP's nxpnfc driver (/dev/nxp-nci): its interrupt,
++	 * level high, wakes the phone through the PDC; VEN enables it; it
++	 * needs no download request pin. NXP's reference design and the
++	 * schematic decide its clock: a crystal, or the module's clock
++	 * requested on CLKREQ (GPIO 91), which no driver reads.
++	 */
++	nfc: nfc@28 {
++		compatible = "nxp,sn-nci";
++		reg = <0x28>;
++
++		interrupts-extended = <&tlmm 89 IRQ_TYPE_LEVEL_HIGH>;
++		nxp,sn-irq = <&tlmm 89 GPIO_ACTIVE_HIGH>;
++		nxp,sn-ven-rstn = <&tlmm 92 GPIO_ACTIVE_HIGH>;
++
++		pinctrl-0 = <&nfc_int_default>, <&nfc_clk_req_default>,
++			    <&nfc_enable_default>;
++		pinctrl-names = "default";
++
++		wakeup-source;
++	};
++};
++
+ &lpass_rx_macro {
+ 	status = "okay";
+ };
+@@ -151,6 +181,20 @@
+ 	};
+ };
+ 
++&spi10 {
++	/* GPIO 40 to 43, which the flip gives its outer display */
++	status = "okay";
++
++	ese@0 {
++		compatible = "nxp,p61";
++		reg = <0>;
++		/* Mode 0, which NXP's p73 driver sets; below its own 25 MHz */
++		spi-max-frequency = <8000000>;
++		/* The NFC controller powers the eSE */
++		nxp,nfcc = "9-0028";
++	};
++};
++
+ &swr0 {
+ 	status = "okay";
+ 
+@@ -201,6 +245,27 @@
+ };
+ 
+ &tlmm {
++	nfc_clk_req_default: nfc-clk-req-default-state {
++		pins = "gpio91";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	nfc_enable_default: nfc-enable-default-state {
++		pins = "gpio92";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	nfc_int_default: nfc-int-default-state {
++		pins = "gpio89";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
+ 	wcd_default: wcd-reset-n-active-state {
+ 		pins = "gpio83";
+ 		function = "gpio";
+diff --git a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+index 548d078..337df01 100644
+--- a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
++++ b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+@@ -354,8 +354,9 @@
+ &i2c9 {
+ 	/*
+ 	 * GPIO 36 and 37, the carriers' bus: the keypad's TCA8418 at 34
+-	 * (each SKU's overlay); the BMA400, PN7150, DRV2605L and VCNL4040,
+-	 * whose interrupts, GPIOs and supplies wait for the schematics.
++	 * (each SKU's overlay), the candybars' NFC controller at 28
++	 * (qcm6490-kario-ref.dts); the BMA400, DRV2605L and VCNL4040, whose
++	 * interrupts, GPIOs and supplies wait for the schematics.
+ 	 */
+ 	status = "okay";
+ };

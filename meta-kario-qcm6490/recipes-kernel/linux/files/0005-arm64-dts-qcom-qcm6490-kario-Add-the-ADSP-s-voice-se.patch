@@ -1,0 +1,101 @@
+From 7d7ea9e6a0fe004e832d5e583e56c708b7532ae9 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 14 Dec 2026 04:40:00 +0800
+Subject: [PATCH] arm64: dts: qcom: qcm6490-kario: Add the ADSP's voice
+ services
+
+A call on Kario's QCM6490 reference phones goes through the ADSP's voice
+services, which q6voice drives: MVM, CVS and CVP on the ADSP's APR, as
+sc7280-mainline's kodiak.dtsi (v7.2.9-sc7280) has them. Add them to the
+carriers' tree rather than to sc7280.dtsi: this kernel's APR bus registers
+every service it finds, whatever its status, and the other SC7280 boards
+have no use for them.
+
+Add the VoiceMMode1 front end to the sound card after MultiMedia3, as the
+Fairphone 5 has it in sc7280-mainline: ASoC numbers the PCMs in the order
+of the links, so MultiMedia1-3 stay hw:0,0-2 and VoiceMMode1 is hw:0,3,
+the PCM Kario's call path holds open during a call.
+
+Upstream-Status: Pending
+---
+ arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi | 46 ++++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+index 65ff5c3..548d078 100644
+--- a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
++++ b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+@@ -29,6 +29,7 @@
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ #include <dt-bindings/sound/qcom,q6asm.h>
+ #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
++#include <dt-bindings/sound/qcom,q6voice.h>
+ #include "sc7280.dtsi"
+ #include "pm7250b.dtsi"
+ #include "pm7325.dtsi"
+@@ -513,6 +514,39 @@
+ 	status = "okay";
+ };
+ 
++&remoteproc_adsp_glink {
++	apr {
++		q6mvm: service@9 {
++			compatible = "qcom,q6mvm";
++			reg = <APR_SVC_ADSP_MVM>;
++			qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++
++			q6voicedai: dais {
++				compatible = "qcom,q6voice-dais";
++				#address-cells = <1>;
++				#size-cells = <0>;
++				#sound-dai-cells = <1>;
++
++				dai@1 {
++					reg = <VOICEMMODE1>;
++				};
++			};
++		};
++
++		q6cvs: service@a {
++			compatible = "qcom,q6cvs";
++			reg = <APR_SVC_ADSP_CVS>;
++			qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++		};
++
++		q6cvp: service@b {
++			compatible = "qcom,q6cvp";
++			reg = <APR_SVC_ADSP_CVP>;
++			qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++		};
++	};
++};
++
+ &remoteproc_cdsp {
+ 	firmware-name = "qcom/qcm6490/kario-ref/cdsp.mbn";
+ 	status = "okay";
+@@ -548,8 +582,8 @@
+ 
+ 	/*
+ 	 * The front ends first: ASoC numbers the PCMs in this order (user
+-	 * space opens MultiMedia1 as hw:0,0). A call's VoiceMMode1 goes after
+-	 * MultiMedia3 once the kernel has q6voice.
++	 * space opens MultiMedia1 as hw:0,0, and a call holds VoiceMMode1,
++	 * hw:0,3, open).
+ 	 */
+ 	mm1-dai-link {
+ 		link-name = "MultiMedia1";
+@@ -575,6 +609,14 @@
+ 		};
+ 	};
+ 
++	voicemmode1-dai-link {
++		link-name = "VoiceMMode1";
++
++		cpu {
++			sound-dai = <&q6voicedai VOICEMMODE1>;
++		};
++	};
++
+ 	speaker-dai-link {
+ 		link-name = "Speaker Playback";
+ 

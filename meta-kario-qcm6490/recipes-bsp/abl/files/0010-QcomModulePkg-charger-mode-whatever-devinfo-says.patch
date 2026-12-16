@@ -1,0 +1,117 @@
+From f1e70bcef9c9b168041deadf092197aa2cf98dd4 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Tue, 15 Dec 2026 22:30:00 +0800
+Subject: [PATCH 10/10] QcomModulePkg: charger mode whatever devinfo says
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+KarioChargerBoot took a power-on by a charger for charger mode only
+where devinfo's charger screen was enabled, which it is not on a fresh
+devinfo, and Kario's fastboot refuses the oem commands that enable it:
+abl-kario never started charger mode, and a phone plugged in while off
+came up as the whole system. Now every power-on by a charger
+(TargetPauseForBatteryCharge) is charger mode, as on the OnePlus 6T
+(off-mode-charge:1), and the try a slot on trial spends and
+androidboot.mode=charger still go by this one answer, so it spends no
+try (kario docs/28 §10).
+
+Not a rescue boot (a recovery reason, misc's boot-recovery or the
+recovery key, 0004): the initramfs takes kario.rescue=1 for rescue mode
+whatever else the command line says, so it gets no charger word and
+spends its try as before; ABL's recovery was not charger mode either.
+
+fastboot's off-mode-charge and charger-screen-enabled say 1, what ABL
+does, not devinfo's flag.
+
+Upstream-Status: Inappropriate [Kario's boot rules]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ QcomModulePkg/Include/Library/KarioAbl.h      | 10 ++++++----
+ QcomModulePkg/Library/BootLib/KarioAbl.c      | 19 ++++++++++---------
+ .../Library/FastbootLib/FastbootCmds.c        |  9 +++++----
+ 3 files changed, 21 insertions(+), 17 deletions(-)
+
+diff --git a/QcomModulePkg/Include/Library/KarioAbl.h b/QcomModulePkg/Include/Library/KarioAbl.h
+index 8ebf091..b769615 100644
+--- a/QcomModulePkg/Include/Library/KarioAbl.h
++++ b/QcomModulePkg/Include/Library/KarioAbl.h
+@@ -62,10 +62,12 @@ KarioSetBootColor (KARIO_COLOR Color);
+ KARIO_COLOR
+ KarioBootColorOf (VOID);
+ 
+-/* Whether ABL starts this boot in charger mode, read once: the try a
+- * slot on trial spends (IsABRetryCountUpdateRequired: none in charger
+- * mode) and the command line's androidboot.mode=charger go by the same
+- * answer (kario docs/43 §8.4). */
++/* Whether ABL starts this boot in charger mode: a power-on by a
++ * charger, read once, whatever devinfo says, and not a rescue boot
++ * (kario docs/28 §10). The try a slot on trial spends
++ * (IsABRetryCountUpdateRequired: none in charger mode) and the command
++ * line's androidboot.mode=charger go by the same answer (kario docs/43
++ * §8.4). */
+ BOOLEAN
+ KarioChargerBoot (VOID);
+ 
+diff --git a/QcomModulePkg/Library/BootLib/KarioAbl.c b/QcomModulePkg/Library/BootLib/KarioAbl.c
+index 1ee9c3f..995842c 100644
+--- a/QcomModulePkg/Library/BootLib/KarioAbl.c
++++ b/QcomModulePkg/Library/BootLib/KarioAbl.c
+@@ -236,13 +236,14 @@ KarioBootColorOf (VOID)
+ BOOLEAN
+ KarioChargerBoot (VOID)
+ {
+-  BOOLEAN BatteryStatus = FALSE;
+-
+-  if (ChargerRead)
+-    return Charger;
+-  ChargerRead = TRUE;
+-  /* Not fatal: on an error BatteryStatus stays FALSE, a normal boot. */
+-  TargetPauseForBatteryCharge (&BatteryStatus);
+-  Charger = BatteryStatus && IsChargingScreenEnable ();
+-  return Charger;
++  if (!ChargerRead) {
++    ChargerRead = TRUE;
++    /* Not fatal: on an error Charger stays FALSE, a normal boot. */
++    TargetPauseForBatteryCharge (&Charger);
++  }
++  /* Whatever devinfo's charger screen says: FALSE on a fresh devinfo, and
++   * Kario's fastboot refuses the oem commands that set it. Never a rescue
++   * boot, which the initramfs starts in rescue mode whatever else the
++   * command line says (kario docs/43 §8.4). */
++  return Charger && !Rescue;
+ }
+diff --git a/QcomModulePkg/Library/FastbootLib/FastbootCmds.c b/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
+index 4f19a45..b991ab3 100644
+--- a/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
++++ b/QcomModulePkg/Library/FastbootLib/FastbootCmds.c
+@@ -2690,9 +2690,9 @@ STATIC VOID UpdateGetVarVariable (VOID)
+   AsciiSPrint (StrBatterySocOk, sizeof (StrBatterySocOk), "%a",
+                BatterySocOk ? "yes" : "no");
+   AsciiSPrint (ChargeScreenEnable, sizeof (ChargeScreenEnable), "%d",
+-               IsChargingScreenEnable ());
++               TRUE);
+   AsciiSPrint (OffModeCharge, sizeof (OffModeCharge), "%d",
+-               IsChargingScreenEnable ());
++               TRUE);
+ }
+ 
+ STATIC VOID WaitForTransferComplete (VOID)
+@@ -4024,11 +4024,12 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
+   AsciiSPrint (StrBatterySocOk, sizeof (StrBatterySocOk), "%a",
+                BatterySocOk ? "yes" : "no");
+   FastbootPublishVar ("battery-soc-ok", StrBatterySocOk);
++  /* Not devinfo's flag, which KarioChargerBoot does not ask. */
+   AsciiSPrint (ChargeScreenEnable, sizeof (ChargeScreenEnable), "%d",
+-               IsChargingScreenEnable ());
++               TRUE);
+   FastbootPublishVar ("charger-screen-enabled", ChargeScreenEnable);
+   AsciiSPrint (OffModeCharge, sizeof (OffModeCharge), "%d",
+-               IsChargingScreenEnable ());
++               TRUE);
+   FastbootPublishVar ("off-mode-charge", ChargeScreenEnable);
+   FastbootPublishVar ("unlocked", IsUnlocked () ? "yes" : "no");
+   KarioPublishShipped ();
+-- 
+2.43.0
+

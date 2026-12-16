@@ -1,0 +1,682 @@
+# kario-bsp
+
+Kario's public board support: the Yocto layers that make
+[Kario](https://github.com/kario-os/kario) run on a vendor's SoC and on a
+phone built with it, one layer per vendor or SoC. Kario's own layer,
+`meta-phone` (images, the initramfs, system updates, `phone-kernel.inc`,
+the boot image classes), stays in kario; what a layer here provides is the
+BSP contract of kario's `docs/24-sku-framework.md` §8.7.3.
+
+Paths in the comments such as `tools/sku.py`, `yocto/kas/...`, `sku/boards/...`
+and `NN-*.md` are kario's (`docs/NN-*.md`).
+
+## Layers
+
+| Layer | Collection | What it holds | Depends on |
+|-------|------------|---------------|------------|
+| `meta-kario-qcom` | `kario-qcom` | What any Qualcomm board on the mainline kernel reuses: `phone-qcom` (the SIM's provisioning session, the modem's carrier configuration and IMS registration, the SIM's logical channels for kario's NFC reader `SIM1`, the modem's GNSS engine, the Bluetooth address, the A/B boot slot and RAUC's `rauc-abl`, the sound card's routing, charger mode's blacklist), `81voltd` (IMS's data service), `q6voiced` (the call's audio path) | `core`, kario's `phone`, meta-qcom's `qcom` |
+| `meta-kario-sdm845` | `kario-sdm845` | The OnePlus 6T (SDM845): the machine `oneplus-fajita`, its kernel `linux-sdm845` and the fragment `phone-fajita.cfg`, the test kernels `linux-sdm845-alctest` and `linux-sdm845-sleeptest` (below, "The ALC test kernel" and "The sleep test kernel"), `firmware-oneplus-sdm845`, `alsa-ucm-conf-sdm845`, libcamera's append for the 6T's cameras (Nura's patches and tuning files), the 6T's part of `base-files` (`/init`, the root's fstab line) | `core`, `phone`, `kario-qcom` |
+| `meta-kario-qcm6490` | `kario-qcm6490` | What any QCM6490 board reuses: Kario's ABL `abl-kario` and `python2-native`, which only its build uses (below, "The bootloader"); the machine `kario-qcm6490` of kario's reference phones (`sku/boards/qcm6490-ref.toml`, `qcm6490-flip.toml`; built by kario's `yocto/kas/phone-qcm6490.yml`), its kernel `linux-yocto` (the append, the fragment `phone-qcm6490.cfg`, which builds in all the initramfs uses, and the patch with the carriers' own device trees `qcm6490-kario-ref.dts` and `qcm6490-kario-flip.dts`: the module's parts as Qualcomm's QCM6490 reference design has them, the carriers' waiting for their schematics), the phones' UCM profile `alsa-ucm-conf-qcm6490` (`24-sku-framework.md` §9.13); QTEE's kernel driver and open user space (below, "QTEE": the append of meta-qcom's `minkipc`, the bring-up tool `qtee-smoke`); NXP's drivers for the candybars' NFC controller, `nxpnfc`, and the controller in their tree (below, "NFC"); the hardware watchdog systemd arms, Gunyah's, by the kernel's patches 0007 to 0009 and `CONFIG_GUNYAH_WATCHDOG=y` (below, "Watchdog"); the flip's outer display without fbdev emulation, by the kernel's patch 0010 and the flip's command line (below, "The flip's outer display"). Built (the profile not yet), not tried on a phone: there is no board yet | `core`, `phone`, `kario-qcom` |
+
+All have `BBFILE_PRIORITY` 15, above `meta-phone`'s 10: their bbappends
+apply after its (`base-files`: meta-phone deletes the `/dev/root` line,
+then the 6T's append adds its own).
+
+The files were kario's `yocto/meta-phone/` until 2026-11-27, at the same
+paths within each layer, and the tests in `tests/` were kario's
+(`yocto/*-test.py`, the `rauc-abl` part of `tools/slots_test.py`):
+kario's `docs/24-sku-framework.md` §8.7.6 lists them.
+
+A new Qualcomm board gets a layer of its own beside `meta-kario-sdm845`
+and reuses `meta-kario-qcom` (and, on QCM6490, `meta-kario-qcm6490`);
+another vendor's SoC gets its own pair. A
+product whose vendor parts may not be published adds a layer from a
+private repository of that vendor (`kario-bsp-qcom-private` for
+Qualcomm) on top of these, and only its product build takes it.
+
+## How kario takes it
+
+- kario's `yocto/kas/phone-fajita.yml` names this repository by URL and a
+  full commit (`repos.kario-bsp.commit`, the one line to change for a new
+  commit); kas checks the layers out at it. kas refuses a commit that `main`
+  no longer has: this repository is published as one commit replaced each
+  time, so kario pins the new one when this one is published again.
+- kario's `make test` and CI fetch this repository at that commit into
+  `build/kario-bsp` (kario's `scripts/kario-bsp.py`) and give its layers
+  to `tools/sku.py check` (`KARIO_BSP_LAYERS`): the 6T's machine file is
+  checked against its board file there (touchscreen built into the kernel,
+  `[audio]` equal to `PHONE_AUDIO_*`, IMS installed from `PHONE_IMS`, the
+  slot program the initramfs installs). They fail when they cannot fetch it.
+- This repository's CI (the workflow `bsp`, on pull requests and by hand)
+  runs `make test` against the kario branch whose
+  `yocto/kas/phone-fajita.yml` pins this commit, dev first, then main (a
+  pull request: kario's dev): its tests read kario's files
+  (`tests/tune-test.py` reads kario's `tune-kryo385.inc`), which kario may
+  have only from the publication that pins this commit. Run it by hand
+  after that publication; before it, it tests against kario's dev and says
+  so in a warning. A run by hand may name another kario branch or commit.
+- Working on both at once: a checkout of this repository beside kario's
+  (`../kario-bsp`), and in kario `KARIO_BSP=../kario-bsp`, which takes it as
+  it is (uncommitted changes too) instead of fetching; builds add
+  `KASEXTRA=yocto/kas/local-bsp.yml`:
+
+```bash
+make test KARIO_BSP=../kario-bsp
+make yocto-build WORK=$HOME/yocto/fajita-work KASFILE=yocto/kas/phone-fajita.yml SKU=oneplus-fajita-t9 \
+    KARIO_BSP=../kario-bsp KASEXTRA=yocto/kas/local-bsp.yml
+```
+
+## The ALC test kernel
+
+`linux-sdm845-alctest` is `linux-sdm845` with one patch more: Michael
+Auer's v2 of 2026-11-20 (`0006-interconnect-qcom-bcm-voter-…`, as posted),
+which replaces the vote the boot loader leaves on RPMh's `ALC` BCM. It is
+for one night's `fastboot boot` (kario's `docs/39-oneplus-6t.md` §5 and
+§14.19 item 2), never for `boot_a` or `boot_b`. The machine's kernel stays
+`linux-sdm845` and no image or package names the test kernel; it is an
+alternate kernel (`KERNEL_PACKAGE_NAME = "kernel-alctest"`) with packages,
+work and deploy directories of its own, so `linux-sdm845`'s tasks, its
+`Image` and the boot image `boot-oneplus-fajita.img` are the same with it
+as without it. Its boot image is `boot-oneplus-fajita-alctest.img`, its
+command line the machine's with `kario.alctest=1`.
+
+Build it in the build directory of the image it boots with: the modules
+on userdata load only into a kernel carrying that directory's module key
+(kario's `phone-kernel.inc`). An overlay that adds it to the targets does
+that (kario's `yocto/kas/generated/` is not in git):
+
+```bash
+printf 'header:\n  version: 18\ntarget:\n  - phone-image\n  - linux-sdm845-alctest\n' > yocto/kas/generated/alctest.yml
+make yocto-build WORK=$HOME/yocto/fajita-work KASFILE=yocto/kas/phone-fajita.yml SKU=oneplus-fajita-t9 \
+    KARIO_BSP=../kario-bsp KASEXTRA=yocto/kas/local-bsp.yml:yocto/kas/generated/alctest.yml
+```
+
+## The sleep test kernel
+
+`linux-sdm845-sleeptest` is `linux-sdm845` with four patches more, for the
+deep-sleep night of kario's `docs/45-6t-checklist.md` §14.19 item 2 (steps
+13 and 14), by `fastboot boot` only, never flashed:
+
+- `0006-interconnect-qcom-bcm-voter-…`, the ALC test kernel's: without it
+  the SoC reaches neither CX collapse nor AOSS sleep, and the other three
+  show nothing;
+- `0007-scsi-ufs-ufs-qcom-Enable-only-lane-clocks-…`, upstream
+  `f07317a8d57f` (v7.4-rc1): UFS enables its three lane clocks alone and
+  not twice, where each resume left all nine of its clocks, the crystal
+  (`bi_tcxo`) among them, one enable higher (report 018: 1774 after 35.7
+  hours);
+- `0008-soc-qcom-rpmh-keep-waiting-…` and
+  `0009-arm64-dts-qcom-sdm845-route-the-SPMI-arbiter-…`, the 0003 and 0001
+  of item 18 of the oneplus6t-pmos fix collection: RPMh waits for a late TX
+  done instead of leaving the RSC a request it has given back (one that
+  never comes now hangs its caller), and the PMIC's interrupts (the power
+  key, RTC alarms, the charger) go through the PDC, which wakes the SoC
+  from CX collapse, rather than straight to the GIC, which is off there.
+
+Like the ALC test kernel it is an alternate kernel
+(`KERNEL_PACKAGE_NAME = "kernel-sleeptest"`) that no image or package
+names, built in the build directory of the image it boots with, by the
+overlay above with `linux-sdm845-sleeptest` as a target; `linux-sdm845` and
+`boot-oneplus-fajita.img` are the same with it as without it. Its boot
+image is `boot-oneplus-fajita-sleeptest.img`, beside
+`boot-oneplus-fajita-alctest.img`, its command line the machine's with
+`kario.sleeptest=1`.
+
+## The bootloader
+
+`meta-kario-qcm6490`'s `abl-kario` builds Kario's ABL for QCM6490 boards
+(kario's `docs/43-phone-partitions.md` §8.8.2, path A; **not tried on a
+phone**): `LinuxLoader.efi` and `abl.elf`, the firmware volume XBL starts
+from `abl_a`/`abl_b`. The source is CodeLinaro's edk2 with Qualcomm's
+`QcomModulePkg` (`clo/la/abl/tianocore/edk2`) at a QCM6490 release tag
+pinned by commit, fetched at build time as that commit alone
+(`BB_GIT_SHALLOW`: the repository holds every LA release's branches and
+tags). It is built with edk2's CLANG35 toolchain (`clang-native`, the
+cross binutils; no C library or GCC for the machine's tune, it is
+freestanding) and `python2-native`: the tag's BaseTools are Python 2,
+built for the build host only, from python.org by sha256; BaseTools' host
+programs get the build host's compilers and `ar`. bitbake built it first
+on 2026-12-10 for the business phone's machine, with oe-core's clang 22.
+Kario's patches (BSD-3-Clause, `recipes-bsp/abl/files/`):
+
+| Patch | What it changes |
+|-------|-----------------|
+| 0001 | `KarioBootPolicyLib`: kario's `boot/policy` module (MIT, copied in from the kario checkout the build uses, `PHONE_FW_SRCDIR`) with a `string.h` shim; BootLib's `KarioAbl.c`: Kario's record in `misc` (the shipped flag), misc's bootloader message, the data wipe |
+| 0002 | fastboot: every command through the rules (locked: state, reboots, the unlock ability, unlock with frp's bit, `oem kario-ship`); the wipe in the bootloader on every change of the lock state; the flashing commands in every variant, the critical lock and unlock in none; `getvar:kario-shipped` |
+| 0003 | the boot state and the rollback index raise by the rules; the keymaster hand-over (`KeyMasterSetRotAndBootState`, `SetVerifiedBootHash`) unchanged |
+| 0004 | recovery reasons (PMIC, misc's `boot-recovery`, the recovery key) boot the current slot with `kario.rescue=1`; Kario's command line words in place of ABL's slot suffix (`kario.factory=1` while not shipped); no `rootwait ro init=`, no `skip_initramfs` |
+| 0005 | the toolchain: BaseTools' GenFw takes the place-relative data relocations (`R_AARCH64_PREL32`) clang 13 and later emit for lookup tables |
+| 0006 | the firmware volume 0x30000 bytes instead of 0x22000 (it was 2824 bytes over with clang 19) |
+| 0007 | no `dtbo` in the partition table (kario docs/43 §8.8.3): `dtbo` requested only where the slot has one; one the signed vbmeta describes is required (also where the partition is missing), one it does not describe is neither loaded nor needed |
+| 0008 | a boot image whose device tree area holds exactly one device tree boots with it as it is, also as the base for a `dtbo`'s overlays: no matching by `qcom,msm-id`, `qcom,board-id`, `qcom,pmic-id`; several are matched as before |
+| 0009 | a boot in charger mode spends no try of a slot on trial: the try (`IsABRetryCountUpdateRequired`) and `androidboot.mode=charger` go by one answer read once (`KarioChargerBoot`; ABL asked the PMIC and devinfo for each), so the command line says charger mode only where no try was spent (kario docs/43 §8.4) |
+| 0010 | every power-on by a charger is charger mode, whatever devinfo's charger screen says (false on a fresh devinfo, and the `oem` commands that set it are refused), so it spends no try either; not a rescue boot, which gets no charger word and spends its try (the initramfs takes `kario.rescue=1` for rescue mode whatever else the command line says); fastboot's `off-mode-charge` and `charger-screen-enabled` say 1 (kario docs/28 §10) |
+
+`files/abl-build.sh` is the one build procedure: the recipe's
+`do_configure` and `do_compile` run it, and so does `make abl-check`.
+`files/abl-pubkey.py` writes `OEMPublicKey.h` from the build's AVB public
+key (`PHONE_AVB_PUBKEY`, default `${PHONE_OTA_KEYS}/avb.pub.pem`, the key
+vbmeta is signed with); it refuses a private key. A product's machine sets
+the override `qcm6490` (`MACHINEOVERRIDES =. "qcm6490:"`) the recipe's
+`COMPATIBLE_MACHINE` names, and its kas file lists this layer; kario's 6T
+build does not take it.
+
+What is here and what is not (decided 2026-12-07, kario docs/43 §8.8.5
+item 2): the recipe, its patches and the scripts that build and check it
+are open source and here, so anyone can read the unlock and verification
+rules; what must stay secret is the key, not the code. Signing stays in
+the vendor's private repository: the recipe deploys `abl-unsigned.elf`,
+and the OEM signing step signs it with keys and vendor tools that never
+come here. So does any ABL source a module vendor has changed (none so
+far).
+
+A change of the lock state (`fastboot flashing lock`/`unlock`, the unlock
+menu) wipes `userdata`, and `metadata` where the phone has one, in the
+bootloader before the state changes; if the wipe fails, the lock state
+stays. Kario's `state` partition is kept (decided 2026-12-07).
+
+`make abl-check` is the compile-only check (docker and the network, so not
+part of `make test`): it fetches the recipe's tag, checks it is the pinned
+commit, applies the patches in the recipe's order, checks the patched
+sources (every request of `dtbo` under `KarioSlotHasDtbo`, a `dtbo` the
+vbmeta does not describe stops no boot, the only device tree taken before
+ABL's matching, a slot on trial's try and `androidboot.mode=charger` by
+the one `KarioChargerBoot`, which asks no devinfo and gives way to a
+rescue boot, fastboot's `off-mode-charge` not devinfo's flag; on a new
+ABL tag it names any new place that
+requests `dtbo` or spends a try outside `IsABRetryCountUpdateRequired`),
+builds in a container (`scripts/abl/Dockerfile`: kas's image,
+clang and the aarch64 binutils) with kario's `boot/policy` and a key
+(`AVB_PUBKEY`, default a throwaway one), and checks the output:
+`LinuxLoader.efi` a PE32+ image for AArch64 with the key and Kario's
+words in it and not ABL's own AOSP test key, `abl.elf` an ELF.
+
+```bash
+make abl-check KARIO=../kario
+make abl-check KARIO=../kario AVB_PUBKEY=/path/avb.pub.pem ABL_APT_MIRROR=http://mirrors.aliyun.com/debian
+```
+
+The same output check runs on what bitbake built, against the key that
+build took, so an ABL the shared sstate built with another build's key is
+refused (a product build runs it after `bitbake abl-kario`):
+
+```bash
+python3 scripts/abl_check.py --built <dir with LinuxLoader.efi and abl.elf> --key <ota-keys>/avb.pub.pem
+```
+
+## QTEE
+
+QTEE is Qualcomm's TrustZone OS; on the QCM6490 phones `meta-kario-qcm6490`
+gives it its open kernel driver and user space. Built, **not tried on a
+phone** (there is no board yet):
+
+- The kernel (`phone-qcm6490.cfg`): qcomtee as a module
+  (`CONFIG_QCOMTEE=m`), with `CONFIG_TEE` and `qcom_tzmem`'s shared memory
+  bridge (`CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE`), which changes how all of the
+  kernel's buffers for TrustZone are shared. `qcom_scm` creates qcomtee's
+  device only where QTEE answers object invocations; udev loads the module
+  from the root and it registers `/dev/tee0`.
+- User space: meta-qcom's recipes, not copies of them: `qcomtee`
+  (quic-teec's libqcomtee, linked into MinkIPC's libraries as a static
+  library) and `minkipc` 1.2.10 (MinkIPC; MinkTEEC, the
+  GlobalPlatform TEE Client API; `qtee_supplicant` with its listeners for
+  QTEE's files, time, TA images and RPMB), in meta-qcom's dynamic layer
+  for meta-oe at the commit kario's `yocto/kas/phone-qcm6490.yml` pins.
+  The machine installs `minkipc-qteesupplicant`. `recipes-security/minkipc`'s
+  append:
+  - starts `qtee_supplicant` with `/dev/tee0` alone: a udev rule in place
+    of minkipc's, which also starts it with the storage's RPMB devices
+    (its unit binds to `/dev/tee0`, so where QTEE gave none that start
+    would wait for the device's timeout), and the unit not enabled for
+    `multi-user.target`. Its drop-in orders it before `phone-keystored`,
+    pulls in `sfsconfig.service` (QTEE's directories under `/var/lib/tee`
+    and `/var/lib/qtee_supplicant`, on `userdata`), never gives it up and
+    gives it kario's -200 for the OOM killer.
+  - runs `qtee_supplicant` as a system user and group of its own,
+    `qteesupplicant` (the `useradd` class), not as root as minkipc's unit
+    has it. `/dev/tee0` (that rule) and the RPMB nodes its RPMB listener
+    opens (`99-qcomtee-rpmb.rules`, which starts nothing: the UFS RPMB
+    unit `/dev/bsg/0:0:0:49476` and the UFS host's `/dev/bsg/ufs-bsg0`;
+    not eMMC's `/dev/mmcblk0rpmb`, the module having no eMMC) are the
+    group's, mode 0660; QTEE's two directories are the user's
+    (`StateDirectory=` in both units' drop-ins; `sfs_config` runs as the
+    user). Its one capability stays
+    `CAP_SYS_RAWIO`, which the kernel wants for the RPMB listener's SCSI
+    security protocol commands and UFS queries on the bsg nodes. The
+    sandbox leaves what minkipc 1.2.10's listeners use (files under
+    those two directories, the clock read, TA images read from
+    `/lib/qtee-tas`, the device tree's `compatible`, `/dev/tee0` and the
+    RPMB nodes): the rest of the file system read-only,
+    `/var/lib/phone` and `/run/phone` (the phone's keys and its services'
+    sockets) hidden, no network, no other device, the system call filter
+    `@system-service`. It waits for udev to finish
+    (`udevadm settle`, at most 5 s) before it starts, because the RPMB
+    listener looks for its nodes only once. The RPMB listener's wake lock
+    (`/sys/power/wake_lock`) wants `CAP_BLOCK_SUSPEND`, which neither
+    minkipc's unit nor this one gives: it runs without it, as it says.
+  - leaves out minkipc's test-signed TAs (`/lib/qtee-tas` stays, empty)
+    and meta-qcom's `mount-tee-partition`, which runs `mkfs.ext4 -F` on the
+    `persist` partition when it finds no ext4 there or `e2fsck -n` finds it
+    damaged (the module's `persist` holds the factory's calibration); puts
+    minkipc's test programs (`minkipc-tests`: `smcinvoke_client`,
+    `gp_test_client`, `xtest_qtee`) and `rpmb_client`
+    (`minkipc-rpmb`: it provisions the RPMB key, which cannot be undone,
+    and erases the RPMB) in packages of their own, in no image.
+- `qtee-smoke` (`recipes-security/qtee-smoke`, Kario's, in no image):
+  through MinkTEEC, a session with the PKCS#11 TA and the TA's ping. Its
+  exit status says how far it got: 0 the TA answered; 3 no context (no
+  `/dev/tee0`); 4 no session (the TA not found, or refused); 5 the TA did
+  not answer as OP-TEE's pkcs11 TA does.
+
+### The test-signed TAs
+
+Qualcomm's test-signed TAs (for each SoC the PKCS#11 TA,
+`FD02C9DA-306C-48C7-A49C-BBD827AE86EE.mbn`, and `tzecotestapp.mbn`; in
+minkipc's `ta/` and in `qualcomm/qtee-tas`) are under Qualcomm's No-Login
+Binary License, an agreement with Qualcomm that whoever installs them
+accepts. It allows redistributing them under its terms, but QTEE loads
+them only where secure boot is not fused, and no Kario image takes them.
+A developer installs them on an unfused sample by hand:
+
+1. Read the licence (`ta/NO.LOGIN.BINARY.LICENSE.QTI.pdf` in minkipc);
+   installing the TAs accepts it.
+2. Take `ta/qcm6490/` from minkipc at the commit meta-qcom's recipe pins
+   (`d60a85d90776ecb3badeff2598974e46212d231b`, `v1.2.10`).
+3. On a bring-up image (SSH over the USB cable), as root:
+   `mkdir -p /var/lib/qtee-tas/qcm6490`, copy the two `.mbn` files there,
+   `mount --bind /var/lib/qtee-tas /lib/qtee-tas`. The root is read-only;
+   `qtee_supplicant` looks for a TA in `/lib/qtee-tas/<name>/` for each
+   compatible of the device tree's root without its vendor (`qcm6490/` for
+   `qcom,qcm6490`). The mount lasts until the next boot.
+
+### Bring-up checklist (not tried on a phone)
+
+On an unfused sample with a bring-up image and the TAs mounted:
+
+1. `dmesg | grep -i -e qcomtee -e qcom_scm -e tzmem` shows no error,
+   `/dev/tee0` is there and `lsmod` lists `qcomtee`. Without `/dev/tee0`,
+   QTEE answered no object invocation (`qcom_scm` says so) or qcomtee
+   failed.
+2. The shared memory bridge broke nothing else: rmtfs, the modem and Wi-Fi
+   come up as before (`systemctl status rmtfs`, ModemManager sees the
+   modem). If they do not, `CONFIG_QCOM_TZMEM_MODE_GENERIC=y` without
+   qcomtee is the way back.
+3. `systemctl status qteesupplicant sfsconfig`: both active;
+   `journalctl -u qteesupplicant`: its listeners registered, and the RPMB
+   listener's `RPMB initialised: dev=...` (not `No RPMB device found`,
+   which a node it could not open gives too). `ps -o user,group,comm
+   -C qtee_supplicant` says `qteesupplicant`; `ls -l /dev/tee0
+   /dev/bsg/ufs-bsg0 /dev/bsg/0:0:0:49476` shows its group, `ls -ln
+   /var/lib/tee /var/lib/qtee_supplicant` its user, `grep Cap
+   /proc/$(pidof qtee_supplicant)/status` only
+   `CAP_SYS_RAWIO` (`0000000000020000`).
+4. At boot `phone-keystored` starts after `qteesupplicant` when both start
+   together (`systemd-analyze critical-chain phone-keystored.service`).
+5. `qtee-smoke` (from the package `bitbake qtee-smoke` writes under
+   `tmp/deploy/`, or an image of your own with
+   `IMAGE_INSTALL:append = " qtee-smoke"`) prints that the PKCS#11 TA
+   answers, with its version (OP-TEE's TA says 0.1.0), and exits 0.
+6. Deeper, with `minkipc-tests` the same way: `smcinvoke_client` with
+   `tzecotestapp`, `gp_test_client`, `xtest_qtee` (OP-TEE's xtest with
+   meta-qcom's patches for QTEE).
+7. Never `rpmb_client` on a board meant to be fused later: an RPMB
+   provisioned with a test key cannot be provisioned again.
+8. What QTEE writes under `/var/lib/tee` and `/var/lib/qtee_supplicant`
+   is there after a reboot, and `qtee-smoke` passes again.
+
+## NFC
+
+The QCM6490 candybars' NFC controller is NXP's SN220, an NCI 2.0
+controller and a secure element (eSE) on one die (kario's
+`24-sku-framework.md` §9.14). `phone-nfcd` speaks NCI to it through a raw
+device node (`30-nfc.md` §6.4 and §8.2), which mainline's `nxp-nci`, keeping
+NCI in the kernel, does not give. Built, **not tried on a phone** (there is
+no board yet):
+
+- `recipes-kernel/nxpnfc`: NXP's GPL drivers at their release tag
+  `NFC_AR_00_7E800_17.07.00_OpnSrc`, each repository pinned by commit:
+  `NXPNFC_I2CDriver` (binds `nxp,sn-nci`, makes `/dev/nxp-nci` in the class
+  `nxpnfc`) and the `ese` directory of `NXPESE_SPIDriver` (binds
+  `nxp,p61`, makes `/dev/p73`). Not Qualcomm's variant (`qcom,sn-nci`,
+  `/dev/nq-nci`). They build for linux-yocto 6.18 as they are (6.18 still
+  has `of_get_named_gpio`, under `CONFIG_GPIOLIB_LEGACY`); Kario's
+  `Makefile` and `Kbuild` build both in one external build, `phone-module`
+  signs them, and the machine installs them. Kario's patches:
+
+  | Patch | Why |
+  |-------|-----|
+  | 0001 `nfc: Create /dev/nxp-nci under the I2C device` | `phone-nfcd` makes the controller a wake-up source while NFC is on, through `/sys/dev/char/<major>:<minor>/device/power/wakeup`; NXP's class device had no parent |
+  | 0002 `nfc: Unlock dev_ref_mutex only where it is held` | every close of `/dev/nxp-nci` unlocked a mutex it did not hold |
+  | 0003 `ese: Probe without an interrupt or reset GPIO` | the SN220's eSE has neither pin: the controller powers and resets it |
+
+- The kernel's patch 0006, in `qcm6490-kario-ref.dts`: on `i2c9`,
+  `nfc@28` with its interrupt on GPIO 89 (level high and a wake-up source:
+  the PDC wakes the SoC by it), VEN on GPIO 92 and no download request pin;
+  CLKREQ's GPIO 91 held as an input with a pull-down until the schematic
+  says how the controller's clock is requested; pin states for the three;
+  the alias `i2c9`, which makes the controller `9-0028`, the name the eSE's
+  `nxp,nfcc` gives; on `spi10` (GPIO 40 to 43), `ese@0` in mode 0 at 8 MHz.
+  The flip's tree has neither: its `spi10` is its outer display's, and it
+  gets NFC only if its structure has room for it.
+- `phone-qcm6490.cfg` no longer builds mainline's PN7150 driver
+  (`nxp-nci`), which nothing on these boards binds; the 6T's
+  `phone-fajita.cfg` keeps it for its PN553.
+
+What `phone-nfcd` gets: the driver's probe toggles VEN and leaves it high,
+so the controller is powered from boot without the `NFC_SET_PWR` ioctl,
+which `phone-nfcd` never sends; `/dev/nxp-nci` is root's, mode 0600, and
+kario's udev rule (`60-phone-nfcd.rules`) gives it and the I2C device's
+`power/wakeup` to group `phone-nfcd`, whose user runs `phone-nfcd` (no
+device policy; kario's docs/17 §5.8); a `read` returns what
+one I2C read gives once the interrupt is high, so `phone-nfcd`'s reads of
+a header and then its payload each get one part of one NCI packet; a
+`write` takes up to 4100 bytes. No firmware is downloaded: the SN220 runs
+the firmware in its flash. NXP's Android HAL downloads its firmware
+library (`libsn220u_fw.so`) only when the controller's version differs
+from the library's, or to recover a controller left in download mode;
+none ships here until NXP's licence for it allows (a private layer's,
+then).
+
+### NFC bring-up checklist (not tried on a phone)
+
+On a candybar with the SN220 fitted, a bring-up image and SSH over the
+USB cable, as root:
+
+1. `lsmod` lists `nfc_i2c` and `p73`; `dmesg | grep -i -e nfc -e p61 -e p73`
+   shows no probe error.
+2. `readlink /sys/bus/i2c/devices/9-0028/driver` names NXP's driver;
+   `i2cdetect -y 9` (i2c-tools, not in the image) shows `UU` at 28.
+3. `ls -l /dev/nxp-nci /dev/p73`: `/dev/nxp-nci` root's in group
+   `phone-nfcd`, `crw-rw----`; `/dev/p73` root's, `crw-------`.
+4. With `phone-nfcd` stopped (`systemctl stop phone-nfcd`), CORE_RESET
+   over `/dev/nxp-nci`:
+
+   ```sh
+   exec 3<>/dev/nxp-nci
+   printf '\040\000\001\001' >&3                      # CORE_RESET_CMD, reset the configuration
+   dd bs=4 count=1 <&3 2>/dev/null | od -An -tx1      # 40 00 01 00: CORE_RESET_RSP, OK
+   dd bs=3 count=1 <&3 2>/dev/null | od -An -tx1      # 60 00 <n>: CORE_RESET_NTF
+   dd bs=<n> count=1 <&3 2>/dev/null | od -An -tx1    # the reason, NCI 2.0 (20), NXP's firmware version
+   exec 3>&-
+   ```
+
+5. With NFC on (Settings › More connections › NFC),
+   `systemctl start phone-nfcd`, then
+   `cat /sys/dev/char/$(cat /sys/class/nxpnfc/nxp-nci/dev)/device/power/wakeup`
+   says `enabled`; `journalctl -u phone-nfcd` shows the controller
+   initialised and the NFCEEs it found: the eSE (`0xC0`) and the SIM over
+   SWP (`0x80`, `0x81` with a second SIM).
+6. A tag held to the phone is read; with the phone suspended, a reader's
+   field wakes it (`cat /sys/power/pm_wakeup_irq` names the controller's
+   interrupt).
+7. With NFC switched off in Settings, step 5's `power/wakeup` says
+   `disabled`, and so it does after `systemctl stop phone-nfcd`; either way
+   the phone suspends and stays suspended (`/sys/power/suspend_stats/fail`
+   does not grow) and a reader's field does not wake it: the I2C core arms
+   the controller's wake-up interrupt from probe on, so without that
+   `disabled` a controller holding it high would abort every suspend
+   (kario's docs/30 §8.2).
+8. The clock as the schematic has it: with a crystal, GPIO 91 stays an
+   unused input; with the module's clock on CLKREQ, its pin state and the
+   clock's description wait for the schematic.
+
+## Watchdog
+
+On Qualcomm's boot chain the hypervisor, Gunyah, owns the QCM6490's APSS
+watchdog: `sc7280.dtsi` keeps its node reserved, so `qcom_wdt` never binds
+it, and the carriers' trees leave it so. Gunyah offers a watchdog of its own
+through SMCCC (the vendor hypervisor service's fast calls `0x86000005` to
+`0x86000008`). The phones' kernel takes upstream's driver for it, so systemd
+has the hardware watchdog kario's boards' `[watchdog]` asks for. Built,
+**not tried on a phone** (there is no board yet):
+
+| Patch | Upstream | What it changes |
+|-------|----------|-----------------|
+| 0007 `firmware: qcom: scm: Register gunyah watchdog device` | `07b9712339e3` (7.2) | `qcom_scm` creates the device `gunyah-wdt` where the hypervisor answers with Gunyah's UID and no `qcom,kpss-wdt` or `arm,sbsa-gwdt` node is enabled; the hunk's context is 6.18's |
+| 0008 `watchdog: Add driver for Gunyah Watchdog` | `ca316e145c35` (7.2) | `gunyah_wdt`: 1 to 32 s (Gunyah takes milliseconds in 16 bits, those above `0x8000` reserved), no pretimeout, a restart bites after 1 ms; it keeps `<linux/mod_devicetable.h>`, which 7.2's `995832b2cebe` drops for headers 6.18 lacks |
+| 0009 `watchdog: gunyah_wdt: Re-enable the watchdog on resume` | `f0dfc756bb46` (7.4-rc3) | without it the watchdog stays off after the first suspend |
+
+`phone-qcm6490.cfg` builds it in (`CONFIG_GUNYAH_WATCHDOG=y`): systemd opens
+`/dev/watchdog0` as it starts, before udev could load a module. Only these
+patches define the option; the 6T's kernel has none of it. The boards'
+`max_timeout = 32` is the driver's, and their run-time and reboot timeouts
+(30 s) fit it. The driver offers no pretimeout: for their `pretimeout`,
+systemd 259 warns that it cannot read the pretimeout governor and runs the
+watchdog without one.
+
+### Watchdog bring-up checklist (not tried on a phone)
+
+1. `cat /sys/class/watchdog/watchdog0/identity` says `Gunyah Watchdog`.
+   No `/sys/bus/platform/devices/gunyah-wdt`: the hypervisor did not answer
+   with Gunyah's UID (or a watchdog node is enabled), and `qcom_scm` created
+   nothing; the device there but no `watchdog0`: Gunyah has no watchdog
+   service (the driver's probe gives up with `-ENODEV`).
+2. `journalctl -b | grep -i watchdog`: systemd uses `/dev/watchdog0`,
+   `'Gunyah Watchdog'`, with a hardware timeout of 30 s (and, for the
+   boards' `pretimeout`, `failed to read pretimeout governor`), not `Failed
+   to open any watchdog device`; `cat /sys/class/watchdog/watchdog0/timeout`
+   says 30.
+3. With `sysctl kernel.panic=0` (no restart after a panic), a panic
+   (`echo c > /proc/sysrq-trigger`) resets the phone within 30 s.
+4. After a suspend and a wake-up, step 3 again resets it (patch 0009).
+
+## The flip's outer display
+
+The flip's outer display, a Sharp LS013B7DH05 memory LCD (kario's
+`24-sku-framework.md` §9.10.14), is a DRM device of its own beside the
+inner panel's `msm`: `sharp-memory`, a module, like the SPI controller it
+is on. phone-paint draws on it through KMS; nothing else should. Upstream's
+driver gives it fbdev emulation, and with it:
+
+- when the renderer's last file closes (it exits or crashes), DRM commits
+  the emulation's framebuffer to the panel (black, or the console) until
+  the next renderer draws, in every boot;
+- fbcon (a boot-log image's `console=tty0`; rescue mode loads no module, so
+  the card is not there) takes framebuffers by number, `fb0` unless
+  `fbcon=map:` says otherwise, and the numbers follow the order the cards
+  register in. `msm`'s card, built in with the inner panel's chain,
+  normally registers before `sharp-memory` loads from the root, but only
+  by that timing: an `msm` supplier probing late, or an inner panel that
+  does not come up, makes the outer display `fb0`, and no `fbcon=map:`
+  names the inner one in every boot (nor does it change the restore);
+- whatever opens `/dev/fbN` may draw on it.
+
+`video=<connector>:d` keeps the emulation off the connector, but the
+connector then reports disconnected to user space too and phone-paint does
+not find the display; `drm_kms_helper.fbdev_emulation` and
+`drm_client_lib.active` are every card's, the inner panel's too. So patch
+0010 (`drm/tiny: sharp-memory: Add a parameter to leave out fbdev
+emulation`, Kario's) adds `fbdev_emulation`, true by default as upstream's,
+and the machine adds `sharp_memory.fbdev_emulation=0` to the A/B boot
+image's command line of the SKUs in `PHONE_OUTER_SKUS` (`ref-flip-qcm6490-4g`;
+the SKU's kas overlay sets `PHONE_SKU`), which modprobe hands the module:
+the outer card has no framebuffer device, and when the renderer exits its
+CRTC goes off with the renderer's framebuffer, which clears the panel. The
+candybars' command line is as before (their tree has no Sharp panel, so the
+driver never binds there), and the 6T's kernel has no such patch. Built,
+**not tried on a phone** (there is no board yet). On the flip:
+`cat /sys/module/sharp_memory/parameters/fbdev_emulation` says `N`, one
+`/sys/class/drm/card*/device/driver` is `sharp_memory`, and the only
+framebuffer is `fb0`, whose `/sys/class/graphics/fb0/name` is `msmdrmfb`.
+
+## What belongs here
+
+- Recipes, machine configurations, bbappends, kernel configuration
+  fragments, systemd units and their drop-ins, the small programs and
+  scripts Kario writes as a BSP's glue (`phone-abslot`, `pdc-select`, ...)
+  and their tests (`tests/`).
+- Recipes that fetch a part from its public source over https at a fixed
+  commit or checksum (`SRC_URI` with `SRCREV` or `SRC_URI[sha256sum]`):
+  upstream programs, the kernel, Qualcomm's ABL source (CodeLinaro), and
+  firmware the recipe fetches at build time (`firmware-oneplus-sdm845`).
+  `make test` refuses any other fetch.
+
+## What never belongs here
+
+- **Binaries of any kind**: firmware, libraries, programs, kernel modules,
+  tuning data, carrier configurations. A recipe fetches them at build time;
+  `make test` refuses ELF, Mach-O and PE files, firmware by its extension
+  and anything over 512 KiB.
+- **Material under NDA or marked confidential**, and anything a vendor
+  contract covers: those parts are in the private repository of that vendor
+  (closed files in the artifact store, fetched by sha256), never here.
+  `make test` refuses the artifact store's addresses, vendor licence flags
+  (`LICENSE_FLAGS = "vendor-..."`) and files marked confidential.
+- Credentials of any kind, presigned URLs.
+- GPL-3.0 components (kario's `INCOMPATIBLE_LICENSE`, docs/24 §8.7.5).
+
+## Licences
+
+This repository's own files (recipes, configuration, units, scripts, the
+glue's sources, tests) are under Apache-2.0 (`LICENSE`), except the
+upstream files the tests build or read: `tests/q6voice/q6voice.[ch]`
+and `tests/smp2p/smp2p.c` (the kernel's, GPL-2.0), `tests/alcvote/` (the
+kernel's `bcm-voter.c` and `rpmh.c`, and the harness built with them,
+GPL-2.0), `tests/ufslaneclk/` (parts of the kernel's `ufs-qcom.c` and
+`ufs-qcom.h`, GPL-2.0-only, and of `ufshcd.c`, GPL-2.0-or-later, and the
+harness built with them, GPL-2.0), `tests/rpmhtimeout/` (the harness built
+with `tests/alcvote/rpmh.c`, GPL-2.0), `tests/spmipdc/` (a part of the
+kernel's `sdm845.dtsi`, GPL-2.0) and `tests/alsa-ucm-conf/` (sdm845-mainline's profiles,
+BSD-3-Clause, its `LICENSE`), the libcamera append's tuning files
+(Nura's, CC0-1.0, as their SPDX line says), `abl-kario`'s `abl-build.sh`
+and `abl-pubkey.py` and `scripts/abl_check.py` (BSD-3-Clause like the
+ABL's patches, as their SPDX line says), and
+`scripts/testdata/aosp-testkey_rsa4096.pub.pem` (the public half of
+AOSP's test key from `external/avb`, the key ABL carries at the tag).
+Patches to a component are
+under its licence. What the recipes build carries its own licence, which each
+recipe's `LICENSE` names:
+
+| Recipe | `LICENSE` |
+|--------|-----------|
+| `phone-qcom` | Apache-2.0 (Kario's) |
+| `81voltd` | GPL-2.0-or-later (upstream's) |
+| `q6voiced` | MIT (upstream's; Kario's drop-in under Apache-2.0) |
+| `linux-sdm845` | GPL-2.0-only (the kernel) |
+| `linux-sdm845-alctest` | GPL-2.0-only (the kernel; a test kernel, never in an image) |
+| `linux-sdm845-sleeptest` | GPL-2.0-only (the kernel; a test kernel, never in an image) |
+| `firmware-oneplus-sdm845` | CLOSED: fetched at build time for the owner's own test phone, never in git; an image with it is not to be published |
+| `alsa-ucm-conf-sdm845` | BSD-3-Clause (sdm845-mainline's profiles) & Apache-2.0 (Kario's speaker set-up) |
+| `libcamera` (kario's recipe, this layer's append) | LGPL-2.1-or-later & GPL-2.0-or-later (libcamera's; the append's patches are under them, its tuning files CC0-1.0) |
+| `abl-kario` | BSD-2-Clause & BSD-3-Clause & MIT (edk2's packages; Qualcomm's `QcomModulePkg` and Kario's patches; kario's `boot/policy`) |
+| `python2-native` | PSF-2.0 (Python's; built for the build host only, never installed on a phone) |
+| `minkipc` (meta-qcom's recipe, this layer's append) | BSD-3-Clause & BSD-2-Clause & GPL-2.0-only (meta-qcom's recipe: MinkIPC, some of whose files say BSD-3-Clause-Clear, and OP-TEE's client and tests; the append's udev rules and drop-ins Apache-2.0). The test-signed TAs the recipe installs, under Qualcomm's No-Login Binary License, which its `LICENSE` leaves out, the append takes out |
+| `qcomtee` (meta-qcom's recipe) | BSD-3-Clause (quic-teec's) |
+| `qtee-smoke` | Apache-2.0 (Kario's; in no image) |
+| `nxpnfc` | GPL-2.0-or-later (NXP's NFC and eSE drivers; Kario's patches under it) |
+
+## Test
+
+```bash
+make test             # KARIO=../kario: a kario checkout beside this one
+```
+
+`make test` runs the repository's rules (`scripts/layer_check.py` and its
+tests), the ABL's host side (`scripts/abl_check_test.py`: `OEMPublicKey.h`
+made from AOSP's public test key byte for byte as ABL ships it, private
+keys and key sizes AVB does not take refused; the recipe's pinned source
+fetched as its commit alone, its patches in order, the key in the task's
+hash, no C library for the machine and the build host's tools for
+BaseTools; the patched sources' rules on the patches' own hunks, each
+applied over the earlier patches' lines; the
+output checks of `make abl-check` and of `--built`; `abl-build.sh`'s
+refusals), the glue's tests against fakes (`tests/`: `phone-abslot` on GPT disk
+images, `rauc-abl` with a model of ABL (a charger-mode boot spends no
+try), `phone-btaddr` against a fake kernel,
+`pdc-select`, `ims-status`, `sim-phonebook`, `gnss-setup` and `gnss-inject-position` against a simulated `qmicli`,
+`phone-qcom-uicc` against a fake qmi-proxy), the kernel's
+`q6voice.c` with `linux-sdm845`'s patches against fake DSP services, the
+register its device tree names for the firmware's download mode (the
+tag's `sdm845.dtsi` with the patches; given a Linux tree at the tag, its
+driver and the 6T's device tree built with its `dtc`), the
+6T's Voice Call speaker against a model of `alsaucm` and the card, the
+6T's NFC (the kernel's options and modules, kario's board, and
+`phone-nfcd` as the 6T runs it: kario's shared unit with the drop-in
+kario's `phone-sku` installs for the 6T, out of the private network
+namespace but still without IP sockets),
+the kernel's `smp2p.c` with the patches against a simulated remote,
+the ALC test kernel (its recipe beside `linux-sdm845`'s, and the kernel's
+`bcm-voter.c` with its patch over `rpmh.c`'s cache: what reaches the RSC
+at the voter's probe and at each suspend, with the patch and without),
+the sleep test kernel (its recipe beside the other two; the kernel's
+`ufs-qcom.c` and `ufshcd_setup_clocks()` with upstream's patch on clocks
+that count their enables, through the UFS core's calls for clock gating,
+runtime suspend and resume and a host reset: every count back to 0 while
+the clocks are off, where without the patch each resume leaves all nine
+one higher; `rpmh.c` with its patch on an RSC whose TX done comes late or
+never; the arbiter's interrupt through the PDC in `sdm845.dtsi`; given a
+Linux tree at the tag, the excerpts are its lines and the 6T's device tree
+built with its `dtc` has the PDC as the arbiter's interrupt parent),
+the kernel's `qcom-pon.c` with the patches on a model of the PMIC's
+registers (the one line it logs of the power-on, warm reset and
+power-off reasons, which kario's `hal/lastboot` tests read),
+the places of the modem chain's services for the kernel's OOM killer
+(as kario's telephonyd; every long-running unit of the layers has one),
+the 6T's rmtfs letting the modem keep what it writes to its own
+partitions (the drop-in merged with meta-qcom's unit, its package and the
+machine; given a kario checkout, kario's `fajita-flash.sh` reading an image
+with it as one that needs the backup's whole copies of those partitions),
+the 6T's cameras (the kernel's options and modules, the
+libcamera append's patches and tuning files, kario's libcamera recipe and
+board), the 6T's GPS (every part Nura runs for it: the kernel's options,
+the modem's firmware, the machine's packages, kario's board),
+the 6T's lockup and hung task detectors (the kernel's options,
+the panics only beside ramoops, kario's restart after a panic and its
+phone-lastboot's guard; given a Linux tree at the recipe's tag, its own
+Kconfig), the 6T's USB as a device built in for the USB console and the
+initramfs' debug hold (the kernel's options, kario's gadget fragments and
+hold; given a Linux tree at the recipe's tag, the 6T's device tree, the
+drivers matching it and its own Kconfig, also from a configuration that
+has them as modules), the 6T's tune (kario's `kryo385`, without the dot
+product instructions its processor lacks, and kario's board and image check of
+its features), the QCM6490 reference phones' machine (Kario's ABL and the
+A/B boot image; the kernel's append and fragments, built in all the
+initramfs uses with the providers its device tree ties it to, the storage
+UFS alone (defconfig's built-in SD/eMMC controller a module); a login on
+the debug UART only in a bring-up image; nothing closed and no private
+product named; given a kario checkout, kario's boards, kas file and the
+SKUs' panels and keypads), QTEE on those phones (the kernel's options, none
+built in for the initramfs; the machine's packages; the minkipc append: no
+TA, no RPMB provisioning, no formatting of `persist` in an image,
+`qtee_supplicant` started by `/dev/tee0` alone and before
+`phone-keystored`, as its own user with only `CAP_SYS_RAWIO`, its group on
+`/dev/tee0` and the RPMB nodes its listener opens, and its sandbox;
+`qtee-smoke` against a fake MinkTEEC; given a kario checkout,
+`phone-keystored`'s unit, which must still reach `/dev/tee0`, and the
+meta-qcom the append was written against), the carriers' device trees (the kernel patch as `git am` takes it
+and the machine builds it; the debug UART, the storage (UFS alone), USB-C over
+pmic_glink, the flip's `usb_2` and fingerprint switch, the sound card on the
+ADSP's APR firmware with its front ends first, the coprocessors' file paths;
+given a kario checkout, every part of its boards described or named as
+waiting for the schematic, every label of their `[wiring]`, the overlay's
+GPIOs left free, the LEDs and backlight as the boards name them, their
+`[audio]` PCMs front ends), the candybars' NFC (NXP's drivers' recipe:
+its pinned source, licence and patches, the modules signed and for the
+machine alone; the controller and its eSE in the candybars' tree, on free
+GPIOs, the eSE naming the controller as the kernel will; nothing of it in
+the 6T's layers; given a kario checkout, the board's wiring and
+`phone-nfcd`'s unit opening the node and writing its `power/wakeup`), the
+QCM6490 phones' watchdog (the kernel's patches as upstream's commits, built
+in, nothing of it in the 6T's layers; `qcom_scm`'s lines and the driver
+against a model of Gunyah: the device only under Gunyah beside the reserved
+APSS watchdog, 1 to 32 s, the reset, a suspend with the resume fix and
+without; no carrier tree touching the APSS watchdog; given a kario
+checkout, the boards' `[watchdog]`), the flip's outer display without
+fbdev emulation (patch 0010's parameter and its one change to the probe,
+the word on the flip's command line alone, the candybars' as before, none
+of it in the 6T's layers; given a kario checkout, the SKUs with a Sharp
+outer display and their kas overlays), kario's `scripts/yocto-check.py --layer` on each layer, and kario's
+`tools/sku.py check` with these layers. Building an image is kario's
+(`make yocto-build`, above).
+
+`phone-qcom-uicc`'s test builds it with libqmi-glib 1.36 or later (the
+first with QMI UIM's logical channels); on a host whose libqmi is older or
+has no headers, `make test` says it skipped it and `make uicc-check` runs it
+in a container with Debian 13's (docker or podman, and the network for its
+packages).
+
+## Publishing
+
+Like kario: one commit, replacing the remote's (`make publish`, kario's
+`scripts/publish.sh`). Then kario pins that commit in
+`yocto/kas/phone-fajita.yml`.
