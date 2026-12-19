@@ -1,0 +1,66 @@
+From 532879b6a9fa5f4acecefc9ae8feb04e7aacdc52 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Fri, 18 Dec 2026 11:00:00 +0800
+Subject: [PATCH] power: supply: qcom_battmgr: Wake the system on charger plug
+ and unplug
+
+Where the ADSP runs the charger, a charger plugged in or pulled out
+reaches Linux only as a USB or wireless property notification from the
+battery manager's firmware. The driver passes it on with
+power_supply_changed(), whose wakeup event is a soft one: it keeps a
+running system awake but does not end suspend-to-idle. A suspended
+system learns of its charger only when something else wakes it.
+
+Where Linux takes the charger's plug interrupt from the PMIC itself,
+that interrupt wakes the system (qcom_smbx's usb-plugin). Make the
+battery manager's device wakeup-capable, enabled by default as there,
+and report a hard wakeup event on it for each USB and wireless property
+notification.
+
+The battery's own notifications and the replies to the driver's
+requests remain without one. Waking on every message of the pmic_glink
+rpmsg channel instead would wake a suspended system for each battery
+report the firmware sends, and abort a suspend whenever user space
+reads a battery property between reading /sys/power/wakeup_count and
+writing it back.
+
+User space can turn the wakeup off with the device's power/wakeup.
+
+[ Kario: for the QCM6490 phones, whose ADSP (SC7280's) runs the
+  charger. kario's hal/pm ChargersWake names the power supplies whose
+  device can wake the system: here qcom-battmgr-usb and
+  qcom-battmgr-wls, both on this device, pmic_glink.power-supply.0. On
+  linux-yocto 6.18.54 (v6.18/standard/base at 8372c22a7d24). ]
+Upstream-Status: Pending [Kario's; neither qcom_battmgr nor pmic_glink reports a wakeup event in mainline, linux-yocto 7.2.15 included]
+---
+ drivers/power/supply/qcom_battmgr.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 7454ec0e9963..b8b30aa16aa4 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -1217,9 +1217,11 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		break;
+ 	case NOTIF_USB_PROPERTY:
+ 		power_supply_changed(battmgr->usb_psy);
++		pm_wakeup_hard_event(battmgr->dev);
+ 		break;
+ 	case NOTIF_WLS_PROPERTY:
+ 		power_supply_changed(battmgr->wls_psy);
++		pm_wakeup_hard_event(battmgr->dev);
+ 		break;
+ 	default:
+ 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
+@@ -1718,6 +1720,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	if (ret)
+ 		return ret;
+ 
++	/* A charger plugged in or pulled out wakes the system */
++	ret = devm_device_init_wakeup(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to init wakeup\n");
++
+ 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
+ 						       qcom_battmgr_callback,
+ 						       qcom_battmgr_pdr_notify,
