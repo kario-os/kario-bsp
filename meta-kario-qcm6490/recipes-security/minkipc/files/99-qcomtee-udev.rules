@@ -1,0 +1,9 @@
+# Kario's in place of minkipc's rule of this name (README, "QTEE"):
+# qtee_supplicant starts with the TEE device qcomtee registers and with
+# nothing else. minkipc's rule also starts it with the storage's RPMB
+# devices, which every board has; its unit binds to /dev/tee0, so where
+# QTEE gave none that start would wait for the device's timeout. The RPMB
+# nodes it serves get its group in 99-qcomtee-rpmb.rules, which starts
+# nothing. /dev/tee0 is its group's: it runs as its own user, and
+# phone-keystored, QTEE's client, as root.
+SUBSYSTEM=="tee", KERNEL=="tee[0-9]*", GROUP="qteesupplicant", MODE="0660", TAG+="systemd", ENV{SYSTEMD_WANTS}+="qteesupplicant.service"

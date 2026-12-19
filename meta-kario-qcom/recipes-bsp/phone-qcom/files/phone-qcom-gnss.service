@@ -1,0 +1,20 @@
+[Unit]
+Description=Let the modem's GNSS engine run for the phone
+# The modem's LOC service answers once the modem is up, which ModemManager
+# waits for; without ModemManager this does not run. The LOC service can
+# come up later still (Nura's modem-gnss.service found so): tried again
+# every 30 s for 5 minutes.
+Requires=ModemManager.service
+After=ModemManager.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/phone-qcom/gnss-setup qrtr://0
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

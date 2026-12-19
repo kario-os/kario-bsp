@@ -1,0 +1,68 @@
+From 8c42499a7adf17c50a0e5e4a0693757ca21e7e46 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Tue, 15 Dec 2026 16:30:00 +0800
+Subject: [PATCH] drm/tiny: sharp-memory: Add a parameter to leave out fbdev
+ emulation
+
+A Sharp memory LCD may be a phone's second display: Kario's flip phone
+has an LS013B7DH05 outside its lid, beside the inner panel on msm, and
+one renderer drives both cards through KMS. drm_client_setup() gives
+every card fbdev emulation, and with it:
+
+- When the card's last file closes (its renderer exits or crashes), the
+  emulation commits its own framebuffer to the panel (black, or the
+  console) until the next renderer draws, in every boot.
+- fbcon takes the framebuffers fbcon=map: names by number, fb0 by
+  default, and the numbers follow the order in which the cards
+  register. On the flip msm's card, built in, normally registers before
+  this driver's module is loaded from the root file system, but only by
+  that timing: an msm supplier that probes late, or an inner panel that
+  does not come up, makes the outer display fb0, and no fbcon=map:
+  names the inner one in every boot.
+- Whatever opens /dev/fbN may draw on it.
+
+video=<connector>:d keeps the emulation off a connector, but the
+connector then reports disconnected to user space too, and the renderer
+no longer finds the display. drm_kms_helper.fbdev_emulation and
+drm_client_lib.active are for every card, the inner panel's too, whose
+console rescue mode needs.
+
+Add fbdev_emulation, true by default as before. With
+sharp_memory.fbdev_emulation=0 on the kernel's command line (modprobe
+passes it to the module) the driver sets up no in-kernel DRM client:
+the card has no framebuffer device, fbcon and drm_log never take it,
+and nothing is committed to the panel when the renderer's last file
+closes; the CRTC goes off with the renderer's framebuffer, which
+clears the panel.
+
+Upstream-Status: Inappropriate [Kario's flip phone: upstream has no per-driver switch for the in-kernel clients]
+---
+ drivers/gpu/drm/tiny/sharp-memory.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/tiny/sharp-memory.c b/drivers/gpu/drm/tiny/sharp-memory.c
+index 64272cd..1f7719b 100644
+--- a/drivers/gpu/drm/tiny/sharp-memory.c
++++ b/drivers/gpu/drm/tiny/sharp-memory.c
+@@ -35,6 +35,11 @@
+ #define SHARP_MEMORY_DISPLAY_UPDATE_MODE 1
+ #define SHARP_MEMORY_DISPLAY_CLEAR_MODE 4
+ 
++static bool fbdev_emulation = true;
++module_param(fbdev_emulation, bool, 0444);
++MODULE_PARM_DESC(fbdev_emulation,
++		 "Set up fbdev emulation and the other in-kernel DRM clients [default=true]");
++
+ enum sharp_memory_model {
+ 	LS010B7DH04,
+ 	LS011B7DH03,
+@@ -627,7 +632,8 @@ static int sharp_memory_probe(struct spi_device *spi)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to register drm device.\n");
+ 
+-	drm_client_setup(drm, NULL);
++	if (fbdev_emulation)
++		drm_client_setup(drm, NULL);
+ 
+ 	return 0;
+ }

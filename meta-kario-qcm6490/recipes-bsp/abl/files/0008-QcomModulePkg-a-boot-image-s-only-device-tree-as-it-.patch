@@ -1,0 +1,133 @@
+From 1f3bf084f04eb30b4b55c00c30687ae58c54772a Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 7 Dec 2026 06:38:03 +0800
+Subject: [PATCH 8/8] QcomModulePkg: a boot image's only device tree as it is
+
+ABL picked the device tree by Qualcomm's ids in it (qcom,msm-id,
+qcom,board-id, qcom,pmic-id) against the board's. A Kario boot image
+carries one device tree, which need not have those ids or the values of
+Qualcomm's table: with nothing to choose, a boot image whose device tree
+area holds exactly one is now booted with it as it is, also as the base
+a dtbo's overlays go on (the dtbo's own entries are matched as before).
+With several, ABL matches them as before.
+
+ABL had a fallback for a single device tree that matched nothing, but it
+read it at the device tree offset from the boot image's start, which is
+right only for boot image header version 2: for version 0 (a kernel with
+the device tree appended, what Kario builds) and 3 (in vendor_boot) the
+offset is from elsewhere, so such a boot stopped with "Device Tree blob
+not found".
+
+Upstream-Status: Inappropriate [Kario's boot image]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ .../Include/Library/LocateDeviceTree.h        |  2 ++
+ QcomModulePkg/Library/BootLib/BootLinux.c     | 17 +++++++--
+ .../Library/BootLib/LocateDeviceTree.c        | 36 +++++++++++++++++++
+ 3 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/QcomModulePkg/Include/Library/LocateDeviceTree.h b/QcomModulePkg/Include/Library/LocateDeviceTree.h
+index dc42a9e..3a315f1 100644
+--- a/QcomModulePkg/Include/Library/LocateDeviceTree.h
++++ b/QcomModulePkg/Include/Library/LocateDeviceTree.h
+@@ -308,6 +308,8 @@ DeviceTreeAppended (void *kernel,
+                     void *tags);
+ VOID *
+ GetSocDtb (void *kernel, UINT32 kernel_size, UINT32 dtb_offset, void *tags);
++VOID *
++KarioOnlyDtb (VOID *Kernel, UINT32 KernelSize, UINT32 DtbOffset);
+ BOOLEAN GetDtboNeeded (VOID);
+ VOID *
+ GetBoardDtb (BootInfo *Info, VOID *DtboImgBuffer);
+diff --git a/QcomModulePkg/Library/BootLib/BootLinux.c b/QcomModulePkg/Library/BootLib/BootLinux.c
+index ae338a7..2f76f84 100644
+--- a/QcomModulePkg/Library/BootLib/BootLinux.c
++++ b/QcomModulePkg/Library/BootLib/BootLinux.c
+@@ -421,6 +421,7 @@ DTBImgCheckAndAppendDT (BootInfo *Info, BootParamlist *BootParamlistPtr)
+   VOID *BoardDtb = NULL;
+   VOID *SocDtb = NULL;
+   VOID *OverrideDtb = NULL;
++  VOID *OnlyDtb = NULL;
+   VOID *Dtb;
+   BOOLEAN DtboCheckNeeded = FALSE;
+   BOOLEAN DtboImgInvalid = FALSE;
+@@ -496,7 +497,19 @@ DTBImgCheckAndAppendDT (BootInfo *Info, BootParamlist *BootParamlistPtr)
+         }
+   }
+   DtboImgInvalid = LoadAndValidateDtboImg (Info, BootParamlistPtr);
+-  if (!DtboImgInvalid) {
++  /* The boot image's only device tree is used as it is, also as the base
++   * for a dtbo's overlays; several are matched against the board. */
++  OnlyDtb = KarioOnlyDtb (ImageBuffer,
++                          ImageSize,
++                          BootParamlistPtr->DtbOffset);
++  if (!DtboImgInvalid && OnlyDtb) {
++    Status = ApplyOverlay (BootParamlistPtr, OnlyDtb, NULL);
++    if (Status != EFI_SUCCESS) {
++      DEBUG ((EFI_D_ERROR, "Error: the device tree does not fit: %r\n",
++              Status));
++      return Status;
++    }
++  } else if (!DtboImgInvalid) {
+     // appended device tree
+     Dtb = DeviceTreeAppended (ImageBuffer,
+                              ImageSize,
+@@ -541,7 +554,7 @@ DTBImgCheckAndAppendDT (BootInfo *Info, BootParamlist *BootParamlistPtr)
+     }
+   } else {
+     /*It is the case of DTB overlay Get the Soc specific dtb */
+-    SocDtb = GetSocDtb (ImageBuffer,
++    SocDtb = OnlyDtb ? OnlyDtb : GetSocDtb (ImageBuffer,
+          ImageSize,
+          BootParamlistPtr->DtbOffset,
+          (VOID *)BootParamlistPtr->DeviceTreeLoadAddr);
+diff --git a/QcomModulePkg/Library/BootLib/LocateDeviceTree.c b/QcomModulePkg/Library/BootLib/LocateDeviceTree.c
+index dd48eb8..5a0494f 100644
+--- a/QcomModulePkg/Library/BootLib/LocateDeviceTree.c
++++ b/QcomModulePkg/Library/BootLib/LocateDeviceTree.c
+@@ -1056,6 +1056,42 @@ GetSocDtb (VOID *Kernel, UINT32 KernelSize, UINT32 DtbOffset, VOID *DtbLoadAddr)
+   return BestDtbInfo.Dtb;
+ }
+ 
++/* The device tree at DtbOffset when it is the only one there, NULL when
++ * there are none or several (arguments as GetSocDtb's). One device tree is
++ * the board's: there is nothing to choose, so it needs neither Qualcomm's
++ * ids nor values matching them (kario docs/43 §8.8.1). */
++VOID *
++KarioOnlyDtb (VOID *Kernel, UINT32 KernelSize, UINT32 DtbOffset)
++{
++  uintptr_t KernelEnd = (uintptr_t)Kernel + KernelSize;
++  VOID *Dtb = NULL;
++  VOID *Only = NULL;
++  struct fdt_header DtbHdr;
++  UINT32 DtbSize = 0;
++
++  if (!DtbOffset ||
++      ((uintptr_t)Kernel + (uintptr_t)DtbOffset) < (uintptr_t)Kernel) {
++    return NULL;
++  }
++  Dtb = Kernel + DtbOffset;
++  while (((uintptr_t)Dtb + sizeof (struct fdt_header)) < KernelEnd) {
++    gBS->CopyMem (&DtbHdr, Dtb, sizeof (struct fdt_header));
++    DtbSize = fdt_totalsize ((const VOID *)&DtbHdr);
++    if (fdt_check_header ((const VOID *)&DtbHdr) != 0 ||
++        fdt_check_header_ext ((VOID *)&DtbHdr) != 0 ||
++        ((uintptr_t)Dtb + DtbSize < (uintptr_t)Dtb) ||
++        ((uintptr_t)Dtb + DtbSize > KernelEnd)) {
++      break;
++    }
++    if (Only) {
++      return NULL;
++    }
++    Only = Dtb;
++    Dtb += DtbSize;
++  }
++  return Only;
++}
++
+ /*
+   Function to extract Dtb from user dtbo partition.
+ */
+-- 
+2.43.7
+
