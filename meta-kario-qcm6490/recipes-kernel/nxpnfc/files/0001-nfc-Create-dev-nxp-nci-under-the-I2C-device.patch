@@ -1,0 +1,36 @@
+From 1d55d33435565a2e8dedc5200770f6ed11f15a85 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 14 Dec 2026 19:00:00 +0800
+Subject: [PATCH 1/2] nfc: Create /dev/nxp-nci under the I2C device
+
+The class device had no parent, so it lived under /sys/devices/virtual
+and user space could not get from the node to the device that wakes the
+phone. Kario's phone-nfcd enables the controller's wake-up through
+/sys/dev/char/<major>:<minor>/device/power/wakeup, the I2C device's,
+which probe makes wake-up capable (device_init_wakeup()). Make the I2C
+device the class device's parent.
+
+Upstream-Status: Pending
+---
+ nfc/common.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/nfc/common.c b/nfc/common.c
+index a69a2fb..200808f 100644
+--- a/nfc/common.c
++++ b/nfc/common.c
+@@ -215,7 +215,13 @@ int nfc_misc_register(struct nfc_dev *nfc_dev,
+ 		unregister_chrdev_region(nfc_dev->devno, count);
+ 		return ret;
+ 	}
+-	nfc_dev->nfc_device = device_create(nfc_dev->nfc_class, NULL,
++	/*
++	 * Under the I2C device, so that user space gets from the node to the
++	 * device that wakes the phone:
++	 * /sys/dev/char/<major>:<minor>/device/power/wakeup.
++	 */
++	nfc_dev->nfc_device = device_create(nfc_dev->nfc_class,
++					    &nfc_dev->i2c_dev.client->dev,
+ 					    nfc_dev->devno, nfc_dev, devname);
+ 	if (IS_ERR(nfc_dev->nfc_device)) {
+ 		ret = PTR_ERR(nfc_dev->nfc_device);

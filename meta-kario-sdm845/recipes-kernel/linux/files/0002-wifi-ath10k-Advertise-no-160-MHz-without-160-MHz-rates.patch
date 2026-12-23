@@ -1,0 +1,46 @@
+From: The Kario authors
+Subject: [PATCH] wifi: ath10k: Advertise no 160 MHz without 160 MHz rates
+
+ath10k_create_vht_cap() gives mac80211 the firmware's VHT capability
+word as it is. WCN3990 firmware (WLAN.HL.2.0) sets Supported Channel
+Width Set 2 (160 and 80+80 MHz) and Extended NSS BW Support 1 in it, a
+pair IEEE 802.11-2016 Table 9-250 reserves; the chip does 20, 40 and
+80 MHz, and its hw_params have no vht160_mcs_rx_highest or
+vht160_mcs_tx_highest. mac80211 takes a 160 MHz access point's channel
+at 160 MHz from the start of the connection, before authenticating, and
+puts the reserved pair in every association request.
+
+On a OnePlus 6T (WCN3990 hw1.0, WLAN.HL.2.0.c8-00050) every attempt to
+join the 5 GHz network of an AX6000 router (an access point that needs
+160 MHz for its rating) ended with "send auth to ... (try 3/3)" and
+"authentication with ... timed out" within a second, at -34 dBm, while
+the same router's 2.4 GHz network joined at once.
+
+Clear the channel width and Extended NSS BW fields when the hardware
+declares no 160 MHz rates. mac80211 then uses at most 80 MHz, and the
+element says "neither 160 nor 80+80", as qcacld-3.0 has it on the same
+chip. Chips with 160 MHz rates (QCA9984, QCA9888) keep the word.
+
+Upstream-Status: Pending
+---
+ drivers/net/wireless/ath/ath10k/mac.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -4901,6 +4901,15 @@
+ 	vht_cap.vht_supported = 1;
+ 	vht_cap.cap = ar->vht_cap_info;
+ 
++	/* WCN3990 firmware claims 160 and 80+80 MHz together with Extended
++	 * NSS BW Support 1, a pair IEEE 802.11-2016 Table 9-250 reserves, on
++	 * hardware that has no 160 MHz rates. mac80211 would bring a 160 MHz
++	 * AP's channel up at 160 MHz before authenticating.
++	 */
++	if (!hw->vht160_mcs_rx_highest && !hw->vht160_mcs_tx_highest)
++		vht_cap.cap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
++				 IEEE80211_VHT_CAP_EXT_NSS_BW_MASK);
++
+ 	if (ar->vht_cap_info & (IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
+ 				IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE)) {
+ 		val = ath10k_mac_get_vht_cap_bf_sts(ar);

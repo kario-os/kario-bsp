@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oneplus6t-pmos-fixes <noreply@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 00:00:00 +0000
+Subject: [PATCH] scsi: ufs: drop the OPP (CX/interconnect vote) in
+ ufshcd_suspend()
+
+Clocks are off in system suspend, so drop the OPP too. Otherwise a
+runtime-active UFS controller keeps the CX power domain at its active
+corner through system suspend and the SoC never reaches CX collapse.
+
+[ Kario: kernel/0005 of item 18 (18-deep-sleep-kernel) in
+  https://github.com/mojavemesa-lgtm/oneplus6t-pmos-fixes at b6e1e339e06a
+  (GPL-2.0-or-later), on linux-yocto 6.18.54 (v6.18/standard/base at
+  8372c22a7d24). Its ufshcd.c hunks are unchanged. The new member of
+  struct ufs_hba follows 6.18's last one and is described in the
+  struct's kernel-doc, as 6.18's members are, instead of in a comment
+  beside it. The QCM6490 machine applies it only where
+  PHONE_QCM6490_UFS_OPP is "1". It has no Signed-off-by, which it needs
+  before it can be sent upstream. ]
+Upstream-Status: Pending
+---
+ drivers/ufs/core/ufshcd.c | 23 +++++++++++++++++++++++
+ include/ufs/ufshcd.h      |  3 +++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 87578e8824d2..2e299537ec00 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -10229,6 +10229,21 @@ static int ufshcd_suspend(struct ufs_hba *hba)
+ 					hba->clk_gating.state);
+ 	}
+ 
++	/*
++	 * Clocks are off: drop the OPP too, so its required-opps (the power
++	 * domain performance level, e.g. CX on Qualcomm) and interconnect votes
++	 * go away. Otherwise a runtime-active controller keeps CX at its active
++	 * corner through system suspend and the SoC never reaches CX collapse.
++	 */
++	if (hba->use_pm_opp && !hba->opp_suspend_freq) {
++		hba->opp_suspend_freq = hba->devfreq ?
++					hba->devfreq->previous_freq : ULONG_MAX;
++		if (!hba->opp_suspend_freq)
++			hba->opp_suspend_freq = ULONG_MAX;
++		if (dev_pm_opp_set_rate(hba->dev, 0))
++			hba->opp_suspend_freq = 0;
++	}
++
+ 	ufshcd_vreg_set_lpm(hba);
+ 	/* Put the host controller in low power mode if possible */
+ 	ufshcd_hba_vreg_set_lpm(hba);
+@@ -10261,6 +10276,14 @@ static int ufshcd_resume(struct ufs_hba *hba)
+ 	if (ret)
+ 		goto out;
+ 
++	/* Restore the OPP dropped in ufshcd_suspend() before clocks run */
++	if (hba->opp_suspend_freq) {
++		ret = ufshcd_opp_set_rate(hba, hba->opp_suspend_freq);
++		if (ret)
++			goto disable_vreg;
++		hba->opp_suspend_freq = 0;
++	}
++
+ 	/* Make sure clocks are enabled before accessing controller */
+ 	ret = ufshcd_setup_clocks(hba, true);
+ 	if (ret)
+diff --git a/include/ufs/ufshcd.h b/include/ufs/ufshcd.h
+index 17fe07dac6a7..23f15dc06350 100644
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -950,6 +950,8 @@ enum ufshcd_mcq_opr {
+  * @dev_lvl_exception_count: count of device level exceptions since last reset
+  * @dev_lvl_exception_id: vendor specific information about the
+  * device level exception event.
++ * @opp_suspend_freq: OPP rate dropped in ufshcd_suspend(), restored in
++ * ufshcd_resume()
+  */
+ struct ufs_hba {
+ 	void __iomem *mmio_base;
+@@ -1124,6 +1126,7 @@ struct ufs_hba {
+ 	int critical_health_count;
+ 	atomic_t dev_lvl_exception_count;
+ 	u64 dev_lvl_exception_id;
++	unsigned long opp_suspend_freq;
+ };
+ 
+ /**

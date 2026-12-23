@@ -1,0 +1,58 @@
+From feb2263d092e2ee19807ec56e375d474c5f67ba8 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 14 Dec 2026 19:00:00 +0800
+Subject: [PATCH] ese: Probe without an interrupt or reset GPIO
+
+The driver reads by polling unless it is built with P61_IRQ_ENABLE, yet
+it refused to probe without nxp,p61-irq; and without nxp,p61-rst its
+reset set-up returned -1, which failed the probe too, although the
+domain reset ioctl already answers -EPERM where there is no reset GPIO.
+The SN220 on Kario's reference phones has neither pin wired: the eSE is
+powered and cold reset through the NFC controller (nxp,nfcc). Require
+the interrupt GPIO only with P61_IRQ_ENABLE, and set up and free the
+reset GPIO only where there is one.
+
+Upstream-Status: Pending
+---
+ ese/ese_reset.c | 2 +-
+ ese/ese_spi.c   | 5 ++++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/ese/ese_reset.c b/ese/ese_reset.c
+index 179031f..0cbdffe 100644
+--- a/ese/ese_reset.c
++++ b/ese/ese_reset.c
+@@ -140,7 +140,7 @@ int perform_ese_gpio_reset(int rst_gpio)
+  */
+ int ese_reset_gpio_setup(struct p61_spi_platform_data *platform_data)
+ {
+-	int ret = -1;
++	int ret = 0;
+ 
+ 	if (gpio_is_valid(platform_data->rst_gpio)) {
+ 		ret = gpio_request(platform_data->rst_gpio, "p61 reset");
+diff --git a/ese/ese_spi.c b/ese/ese_spi.c
+index 4ec330a..aa075c2 100644
+--- a/ese/ese_spi.c
++++ b/ese/ese_spi.c
+@@ -655,8 +655,10 @@ static int p61_parse_dt(struct device *dev,
+ 	int errorno = 0;
+ 
+ 	data->irq_gpio = of_get_named_gpio(np, "nxp,p61-irq", 0);
++#ifdef P61_IRQ_ENABLE
+ 	if ((!gpio_is_valid(data->irq_gpio)))
+ 		return -EINVAL;
++#endif
+ 
+ 	data->rst_gpio = of_get_named_gpio(np, "nxp,p61-rst", 0);
+ 	if ((!gpio_is_valid(data->rst_gpio)))
+@@ -839,7 +841,8 @@ static void p61_remove(struct spi_device *spi)
+ 	}
+ #endif
+ 	if (p61_dev != NULL) {
+-		gpio_free(p61_dev->rst_gpio);
++		if (gpio_is_valid(p61_dev->rst_gpio))
++			gpio_free(p61_dev->rst_gpio);
+ 
+ #ifdef P61_IRQ_ENABLE
+ 		free_irq(p61_dev->spi->irq, p61_dev);

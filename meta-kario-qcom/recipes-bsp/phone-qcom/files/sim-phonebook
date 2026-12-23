@@ -1,0 +1,104 @@
+#!/bin/sh
+# Prints the SIM card's phone book for phone-telephonyd
+# (telephonyd/src/modem.hpp, sim_book_reading): ModemManager has no
+# interface for it and the modem no AT port to read it with. A line
+# "<record> <hex>" for each record that is not empty, its bytes as QMI's
+# UIM service reads them on the primary provisioning session, and exit 0;
+# exit 1 with why on one line when no phone book is found or the modem does
+# not answer. telephonyd kills it after 100 s.
+#
+# The book is EF_ADN (3GPP TS 31.102 §4.4.2.3), looked for where Android
+# looks first: the global phone book of a USIM, whose EF_PBR in
+# DF_TELECOM/DF_PHONEBOOK names its EF_ADN files; then DF_TELECOM's own,
+# a 2G SIM's; then the USIM application's phone book. Records are numbered
+# on from one EF_ADN file to the next. qmicli does one request per run,
+# through qmi-proxy (-p) as ModemManager's requests go.
+#
+#   sim-phonebook [qrtr://<node>]
+set -u
+dev=${1:-qrtr://0}
+why=
+n=0
+found=0
+
+fail() {
+	line=$(printf '%s\n' "$1" | sed -n '/^error/{p;q;}')
+	[ -n "$line" ] || line=$(printf '%s\n' "$1" | sed -n '/./{p;q;}')
+	echo "sim-phonebook: $line" >&2
+	exit 1
+}
+
+# attrs <file>: size and count, its records' size and number; 1 when it
+# is not a file of records (why: what qmicli said).
+attrs() {
+	size=''
+	count=''
+	out=$(qmicli -p -d "$dev" --uim-get-file-attributes="$1" 2>&1) || {
+		why=$out
+		return 1
+	}
+	size=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*Record size: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+	count=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*Record count: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+	[ -n "$size" ] && [ -n "$count" ] && [ "$size" -gt 0 ] && [ "$count" -gt 0 ]
+}
+
+# record <file> <number> <size>: hex, the record's bytes in lower case.
+record() {
+	out=$(qmicli -p -d "$dev" --uim-read-record="record-number=$2,record-length=$3,file=$(echo "$1" | tr ',' '-')" 2>&1) ||
+		fail "$out"
+	hex=$(printf '%s\n' "$out" | sed -n '/^Read result:/,$p' | sed 1d | tr -d ' \t:\r\n' | tr 'A-F' 'a-f')
+}
+
+# adn <file>: prints its records that are not empty, numbered on from the
+# last file's; 1 when it is not there.
+adn() {
+	attrs "$1" || return 1
+	set -- "$1" "$size" "$count"
+	i=1
+	while [ "$i" -le "$3" ]; do
+		record "$1" "$i" "$2"
+		case $hex in
+		*[!f]*) echo "$((n + i)) $hex" ;;
+		esac
+		i=$((i + 1))
+	done
+	n=$((n + $3))
+	found=1
+}
+
+# book <directory>: prints the phone book whose EF_PBR is in the
+# directory, the EF_ADN files of its type 1 templates (A8, the tag C0);
+# 1 when it has none.
+book() {
+	attrs "$1,0x4F30" || return 1
+	set -- "$1" "$size" "$count"
+	ids=
+	i=1
+	while [ "$i" -le "$3" ]; do
+		record "$1,0x4F30" "$i" "$2"
+		ids="$ids $(printf '%s\n' "$hex" | awk '
+			function byte(k) { return index("0123456789abcdef", substr(s, 2 * k + 1, 1)) * 16 - 17 + index("0123456789abcdef", substr(s, 2 * k + 2, 1)) }
+			{
+				s = $0
+				m = length(s) / 2
+				k = 0
+				while (k + 1 < m && byte(k) != 255) {
+					l = byte(k + 1)
+					if (byte(k) == 168)
+						for (j = k + 2; j + 3 < k + 2 + l && j + 3 < m; j += 2 + byte(j + 1))
+							if (byte(j) == 192 && byte(j + 1) >= 2) printf "%s%s ", substr(s, 2 * j + 5, 2), substr(s, 2 * j + 7, 2)
+					k += 2 + l
+				}
+			}')"
+		i=$((i + 1))
+	done
+	for id in $ids; do
+		adn "$1,0x$id" || true
+	done
+	[ "$found" = 1 ]
+}
+
+book 0x3F00,0x7F10,0x5F3A && exit 0
+adn 0x3F00,0x7F10,0x6F3A && exit 0
+book 0x3F00,0x7FFF,0x5F3A && exit 0
+fail "${why:-error: no phone book on the card}"

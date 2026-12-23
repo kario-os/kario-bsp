@@ -1,0 +1,13 @@
+[Unit]
+Description=The SIM's logical channels for phone-telephonyd (the SIM as a secure element)
+
+[Socket]
+# Where kario's phone-telephonyd looks for it (--run-dir's uicc.sock):
+# its group's alone, as telephonyd runs as phone-telephonyd (kario's
+# docs/17 §5.8); tests/nfc-test.py checks it against kario's unit.
+ListenStream=/run/phone/uicc.sock
+SocketGroup=phone-telephonyd
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target
