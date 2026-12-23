@@ -1,0 +1,79 @@
+From: David Heidelberg <david@ixit.cz>
+Date: Sun, 13 Dec 2026 21:36:52 +0100
+Subject: [PATCH] arm64: dts: qcom: sdm845-oneplus: Enlarge CDSP memory region
+ to 9 MiB
+
+The OnePlus 6/6T CDSP firmware (cdsp.mbn) has LOAD segments spanning
+0x95d00000..0x96600000 (9 MiB), which exceeds the 8 MiB cdsp_mem region
+inherited from sdm845.dtsi and causes CDSP boot to fail with:
+
+  qcom_q6v5_pas remoteproc-cdsp: segment outside memory range
+  remoteproc remoteproc1: can't start rproc cdsp: -22
+
+Override cdsp_mem to 9 MiB (0x95d00000..0x96600000) and shift the
+following mba_region (0x96600000), slpi_mem (0x96800000), and spss_mem
+(0x97c00000) regions by 1 MiB to match the downstream OnePlus 6/6T
+reserved-memory layout.
+
+Fixes: 288ef8a42612 ("arm64: dts: sdm845: add oneplus6/6t devices")
+Cc: stable@vger.kernel.org
+Signed-off-by: David Heidelberg <david@ixit.cz>
+Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Reviewed-by: Abel Vesa <abel.vesa@oss.qualcomm.com>
+
+[ Kario: v1 with the two reviews it got, on sdm845-mainline's
+  sdm845-7.1-rc1-r0, whose sdm845-oneplus-common.dtsi has three
+  #include lines more than the patch's base: both hunks are three lines
+  further on, with three lines of context; their lines are the patch's.
+  The 9 MiB firmware is OxygenOS 11's, CDSP.HT.1.1-00121-SDM845-1.255607.4,
+  which the 6T's modem partition holds; firmware-oneplus-sdm845's,
+  CDSP.HT.1.1-00068, spans 8 MiB and loads in either region. OnePlus's
+  kernel for Android 11 (android_kernel_oneplus_sdm845,
+  oneplus/SDM845_R_11.0) has these four regions, its Android 9 and 10
+  branches sdm845.dtsi's. ]
+Upstream-Status: Submitted [https://lore.kernel.org/all/20261213-oneplus-cdsp-mem-v1-1-c386559e11a0@ixit.cz/]
+---
+ .../arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi | 24 ++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+--- a/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-common.dtsi
+@@ -22,7 +22,11 @@
+ #include "pm8998.dtsi"
+ #include "pmi8998.dtsi"
+ 
++/delete-node/ &cdsp_mem;
++/delete-node/ &mba_region;
+ /delete-node/ &rmtfs_mem;
++/delete-node/ &slpi_mem;
++/delete-node/ &spss_mem;
+ 
+ / {
+ 	chassis-type = "handset";
+@@ -126,6 +130,26 @@
+ 	};
+ 
+ 	reserved-memory {
++		cdsp_mem: memory@95d00000 {
++			reg = <0 0x95d00000 0 0x900000>;
++			no-map;
++		};
++
++		mba_region: memory@96600000 {
++			reg = <0 0x96600000 0 0x200000>;
++			no-map;
++		};
++
++		slpi_mem: memory@96800000 {
++			reg = <0 0x96800000 0 0x1400000>;
++			no-map;
++		};
++
++		spss_mem: memory@97c00000 {
++			reg = <0 0x97c00000 0 0x100000>;
++			no-map;
++		};
++
+ 		cont_splash_mem: splash@9d400000 {
+ 			reg = <0 0x9d400000 0 0x02400000>;
+ 			no-map;

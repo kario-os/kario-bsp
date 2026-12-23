@@ -1,0 +1,56 @@
+# CI for kario-bsp (README.md). It runs for pull requests and by hand only,
+# never on a schedule: make test against the kario branch that pins this
+# commit (dev, else main; for a pull request, or a commit no kario pins yet,
+# kario's dev, with a warning in the latter case), or the branch given by
+# hand (its scripts/yocto-check.py and tools/sku.py), with the C compiler,
+# shellcheck and sgdisk the tests use.
+name: bsp
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      kario:
+        description: "kario's branch or commit to test against (empty: the kario branch that pins this commit)"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bsp-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Which kario
+        id: kario
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ inputs.kario }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          ref=$ASKED
+          if [ -z "$ref" ] && [ "$EVENT" != pull_request ]; then
+            for b in dev main; do
+              if gh api "repos/kario-os/kario/contents/yocto/kas/phone-fajita.yml?ref=$b" -H 'Accept: application/vnd.github.raw' | grep -q "$SHA"; then
+                ref=$b
+                break
+              fi
+            done
+            [ -n "$ref" ] || echo "::warning::no kario branch pins $SHA yet: testing against kario's dev; run this again after the kario publication that pins it"
+          fi
+          echo "ref=${ref:-dev}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: kario-os/kario
+          ref: ${{ steps.kario.outputs.ref }}
+          path: kario
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y shellcheck gdisk
+      - name: The layers' rules, the ABL's and the glue's tests, yocto-check and the SKUs' machine checks
+        run: make test KARIO=kario
