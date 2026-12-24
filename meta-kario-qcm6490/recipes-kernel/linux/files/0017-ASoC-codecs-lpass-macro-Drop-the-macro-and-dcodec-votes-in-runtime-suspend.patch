@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Sat, 19 Dec 2026 18:00:00 +0800
+Subject: [PATCH] ASoC: codecs: lpass-macro: Drop the macro and dcodec
+ votes in runtime suspend
+
+The VA, RX and TX macros prepare and enable their "macro" and "dcodec"
+clocks in probe and release them only in remove. Where these clocks are
+the ADSP's LPASS_HW_MACRO_VOTE and LPASS_HW_DCODEC_VOTE (q6afe's or
+q6prm's vote clocks), each prepare is a vote that keeps the audio
+subsystem's core powered and clocked. A probed macro thus keeps LPASS
+out of its low power state for as long as the system runs, also while
+nothing plays and the macro itself is runtime suspended.
+
+The runtime PM callbacks already release mclk, npl and fsgen, put the
+register map in cache-only mode and mark it dirty before that, and sync
+it back after enabling them again. Release the macro and dcodec clocks
+there too: last on suspend and first on resume, in the order probe
+enables them. The register map is cache-only before the votes go and is
+synced after they are back, so registers LPASS loses while collapsed
+are written again.
+
+The LPASS LPI pin controller holds the same two votes; commit
+b719ede389d8 ("pinctrl: qcom: lpass-lpi: Switch to PM clock framework
+for runtime PM") makes it drop them while it is idle.
+
+[ Kario: for the QCM6490 phones, whose carriers' tree gives the three
+  macros the ADSP's vote clocks (q6afecc) as "macro" and "dcodec"; with
+  the LPI pin controller's (patches 0014-0016) these are the four
+  holders of the votes on the candybars (the flip's tree enables no
+  macro). Applied only where a build sets PHONE_QCM6490_LPASS_PM = "1".
+  On linux-yocto 6.18.54 (v6.18/standard/base at 8372c22a7d24). ]
+Upstream-Status: Pending [Kario's, to be sent once a board shows the votes released and sound working; mainline's macros (v7.4-rc7, and linux-yocto 7.2.15) hold both clocks from probe to remove]
+---
+ sound/soc/codecs/lpass-rx-macro.c | 20 +++++++++++++++++++-
+ sound/soc/codecs/lpass-tx-macro.c | 20 +++++++++++++++++++-
+ sound/soc/codecs/lpass-va-macro.c | 27 ++++++++++++++++++++++++---
+ 3 files changed, 62 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index a8fc842cc94e..af6218fd48d6 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3980,6 +3980,8 @@ static int rx_macro_runtime_suspend(struct device *dev)
+ 	clk_disable_unprepare(rx->fsgen);
+ 	clk_disable_unprepare(rx->npl);
+ 	clk_disable_unprepare(rx->mclk);
++	clk_disable_unprepare(rx->dcodec);
++	clk_disable_unprepare(rx->macro);
+ 
+ 	return 0;
+ }
+@@ -3989,10 +3991,22 @@ static int rx_macro_runtime_resume(struct device *dev)
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(rx->macro);
++	if (ret) {
++		dev_err(dev, "unable to prepare macro\n");
++		return ret;
++	}
++
++	ret = clk_prepare_enable(rx->dcodec);
++	if (ret) {
++		dev_err(dev, "unable to prepare dcodec\n");
++		goto err_dcodec;
++	}
++
+ 	ret = clk_prepare_enable(rx->mclk);
+ 	if (ret) {
+ 		dev_err(dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	ret = clk_prepare_enable(rx->npl);
+@@ -4014,6 +4028,10 @@ static int rx_macro_runtime_resume(struct device *dev)
+ 	clk_disable_unprepare(rx->npl);
+ err_npl:
+ 	clk_disable_unprepare(rx->mclk);
++err_mclk:
++	clk_disable_unprepare(rx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(rx->macro);
+ 
+ 	return ret;
+ }
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index 8cf8a9b68796..58762a6fb374 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2409,6 +2409,8 @@ static int tx_macro_runtime_suspend(struct device *dev)
+ 	clk_disable_unprepare(tx->fsgen);
+ 	clk_disable_unprepare(tx->npl);
+ 	clk_disable_unprepare(tx->mclk);
++	clk_disable_unprepare(tx->dcodec);
++	clk_disable_unprepare(tx->macro);
+ 
+ 	return 0;
+ }
+@@ -2418,10 +2420,22 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(tx->macro);
++	if (ret) {
++		dev_err(dev, "unable to prepare macro\n");
++		return ret;
++	}
++
++	ret = clk_prepare_enable(tx->dcodec);
++	if (ret) {
++		dev_err(dev, "unable to prepare dcodec\n");
++		goto err_dcodec;
++	}
++
+ 	ret = clk_prepare_enable(tx->mclk);
+ 	if (ret) {
+ 		dev_err(dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	ret = clk_prepare_enable(tx->npl);
+@@ -2444,6 +2458,10 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 	clk_disable_unprepare(tx->npl);
+ err_npl:
+ 	clk_disable_unprepare(tx->mclk);
++err_mclk:
++	clk_disable_unprepare(tx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(tx->macro);
+ 
+ 	return ret;
+ }
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index 38e8b190d5c2..65dcc750178b 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1691,6 +1691,8 @@ static int va_macro_runtime_suspend(struct device *dev)
+ 		clk_disable_unprepare(va->npl);
+ 
+ 	clk_disable_unprepare(va->mclk);
++	clk_disable_unprepare(va->dcodec);
++	clk_disable_unprepare(va->macro);
+ 
+ 	return 0;
+ }
+@@ -1700,18 +1702,29 @@ static int va_macro_runtime_resume(struct device *dev)
+ 	struct va_macro *va = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	ret = clk_prepare_enable(va->macro);
++	if (ret) {
++		dev_err(va->dev, "unable to prepare macro\n");
++		return ret;
++	}
++
++	ret = clk_prepare_enable(va->dcodec);
++	if (ret) {
++		dev_err(va->dev, "unable to prepare dcodec\n");
++		goto err_dcodec;
++	}
++
+ 	ret = clk_prepare_enable(va->mclk);
+ 	if (ret) {
+ 		dev_err(va->dev, "unable to prepare mclk\n");
+-		return ret;
++		goto err_mclk;
+ 	}
+ 
+ 	if (va->has_npl_clk) {
+ 		ret = clk_prepare_enable(va->npl);
+ 		if (ret) {
+-			clk_disable_unprepare(va->mclk);
+ 			dev_err(va->dev, "unable to prepare npl\n");
+-			return ret;
++			goto err_npl;
+ 		}
+ 	}
+ 
+@@ -1719,6 +1732,14 @@ static int va_macro_runtime_resume(struct device *dev)
+ 	regcache_sync(va->regmap);
+ 
+ 	return 0;
++err_npl:
++	clk_disable_unprepare(va->mclk);
++err_mclk:
++	clk_disable_unprepare(va->dcodec);
++err_dcodec:
++	clk_disable_unprepare(va->macro);
++
++	return ret;
+ }
+ 
+ 
+-- 
+2.43.0
+

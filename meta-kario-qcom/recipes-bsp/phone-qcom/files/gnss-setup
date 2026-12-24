@@ -1,0 +1,33 @@
+#!/bin/sh
+# Lets the modem's GNSS engine run for the phone (phone-qcom-gnss). The
+# SDM845 modem starts with its engine locked for every position session:
+# no fix, no NMEA and no XTRA servers until it is unlocked for the sessions
+# the phone starts ("mt": only the network's stay locked). It also has the
+# engine send every NMEA sentence it can, RMC with the speed and the date
+# among them (ModemManager asks only for GGA, GSA and GSV). Nura's
+# soc-qcom-modem does the same after ModemManager (modem-gnss.service);
+# kario's ModemManager unlocks the engine at each modem start too (its
+# meta-phone backports), this does it whatever ModemManager does.
+# Exits 1 with why when the modem does not take it (its LOC service may
+# come up after ModemManager: the unit tries again).
+#
+#   gnss-setup [qrtr://<node>]
+set -u
+dev=${1:-qrtr://0}
+
+# fail <qmicli's output>: its error line, or its first.
+fail() {
+	why=$(printf '%s\n' "$1" | sed -n '/^error/{p;q;}')
+	[ -n "$why" ] || why=$(printf '%s\n' "$1" | sed -n '/./{p;q;}')
+	echo "gnss-setup: $why" >&2
+	exit 1
+}
+
+out=$(qmicli -d "$dev" --loc-set-engine-lock=mt 2>&1) || fail "$out"
+out=$(qmicli -d "$dev" --loc-set-nmea-types=all 2>&1) || fail "$out"
+out=$(qmicli -d "$dev" --loc-get-engine-lock 2>&1) || fail "$out"
+lock=$(printf '%s\n' "$out" | sed -n 's/^Successfully retrieved engine lock: \([a-z]*\).*/\1/p' | head -n 1)
+case $lock in
+mt | none) echo "gnss-setup: the engine runs for the phone (lock $lock), every NMEA sentence" ;;
+*) fail "error: the engine is still locked (${lock:-no lock in the answer})" ;;
+esac

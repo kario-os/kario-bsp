@@ -1,0 +1,47 @@
+From: The Kario authors
+Subject: [PATCH] soc: qcom: smp2p: Reset the inbound values only on a restart
+
+Commit 42c4cf5d4828 ("soc: qcom: smp2p: Add support for smp2p v2") sets
+the last handled value of every inbound entry to 0 "when SSR is
+detected", so that bits the restarted remote raises again are seen as
+rising edges. qcom_smp2p_check_ssr() does it on every interrupt once the
+SSR ack feature is negotiated, restart or not. Each interrupt then takes
+every bit that is still set for a new rising edge and calls its handler
+again.
+
+On a OnePlus 6T (SDM845) running v7.1-rc1 every boot logs "qcom-q6v5-mss
+4080000.remoteproc: Handover signaled, but it already happened" some
+1.1 to 1.2 s after the modem is up, and the cdsp's qcom_q6v5_pas has
+logged the same line: the next interrupt on the edge fires the handover
+interrupt a second time. The handlers that matter ignore the repeat
+(q6v5's handover_issued, IPA's notified), but every other consumer of
+an smp2p rising edge sees it too.
+
+Return early when the remote has not restarted, as before v2.
+
+Fixes: 42c4cf5d4828 ("soc: qcom: smp2p: Add support for smp2p v2")
+Upstream-Status: Pending
+---
+ drivers/soc/qcom/smp2p.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+--- a/drivers/soc/qcom/smp2p.c
++++ b/drivers/soc/qcom/smp2p.c
+@@ -194,13 +194,16 @@
+ 
+ 	restart_done = in->flags & BIT(SMP2P_FLAGS_RESTART_DONE_BIT);
+ 	restart = restart_done != smp2p->ssr_ack;
++	if (!restart)
++		return false;
++
+ 	list_for_each_entry(entry, &smp2p->inbound, node) {
+ 		if (!entry->value)
+ 			continue;
+ 		entry->last_value = 0;
+ 	}
+ 
+-	return restart;
++	return true;
+ }
+ 
+ static void qcom_smp2p_do_ssr_ack(struct qcom_smp2p *smp2p)

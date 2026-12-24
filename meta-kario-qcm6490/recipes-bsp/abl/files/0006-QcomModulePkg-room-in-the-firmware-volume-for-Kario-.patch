@@ -1,0 +1,47 @@
+From aaa1332826c5bc0d6c2d4f3d63466a3ff64999d9 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 7 Dec 2026 03:05:44 +0800
+Subject: [PATCH 6/6] QcomModulePkg: room in the firmware volume for Kario's
+ build
+
+With Kario's patches, built by a current clang (19), the compressed
+firmware volume is 2824 bytes over the 0x22000 bytes the flash device
+had (GenFv: "the required fv image size 0x22b08 exceeds the set fv
+image size 0x22000"). The device gets 0x30000 bytes. How large the
+image XBL loads from abl_a/b may be is a board's fact (not verified).
+
+Upstream-Status: Inappropriate [room for Kario's patches]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ QcomModulePkg/QcomModulePkg.fdf | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/QcomModulePkg/QcomModulePkg.fdf b/QcomModulePkg/QcomModulePkg.fdf
+index ce0eac8..a0827d2 100644
+--- a/QcomModulePkg/QcomModulePkg.fdf
++++ b/QcomModulePkg/QcomModulePkg.fdf
+@@ -50,10 +50,10 @@
+ 
+ [FD.QcomModule_EFI]
+ BaseAddress   = 0x80200000|gEmbeddedTokenSpaceGuid.PcdEmbeddedFdBaseAddress  #The base address of the FLASH Device.
+-Size          = 0x00022000|gEmbeddedTokenSpaceGuid.PcdEmbeddedFdSize         #The size in bytes of the FLASH Device
++Size          = 0x00030000|gEmbeddedTokenSpaceGuid.PcdEmbeddedFdSize         #The size in bytes of the FLASH Device
+ ErasePolarity = 1
+ BlockSize     = 0x200
+-NumBlocks     = 0x110
++NumBlocks     = 0x180
+ 
+ ################################################################################
+ #
+@@ -72,7 +72,7 @@ NumBlocks     = 0x110
+ ################################################################################
+ 
+ # 512 bytes of configuration header & 8 bytes of image header
+-0x00000000|0x00022000
++0x00000000|0x00030000
+ gEmbeddedTokenSpaceGuid.PcdFlashFvMainBase|gEmbeddedTokenSpaceGuid.PcdFlashFvMainSize
+ FV = FVMAIN_COMPACT
+ 
+-- 
+2.43.7
+
