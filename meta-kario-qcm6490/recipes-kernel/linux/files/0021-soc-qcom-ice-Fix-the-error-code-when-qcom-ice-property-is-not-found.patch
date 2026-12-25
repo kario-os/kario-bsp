@@ -1,0 +1,38 @@
+From 462a85f9f887a4fef36550bb76c7f7d7a0fa296c Mon Sep 17 00:00:00 2001
+From: Manivannan Sadhasivam <manivannan.sadhasivam@oss.qualcomm.com>
+Date: Wed, 20 May 2026 21:27:04 +0530
+Subject: [PATCH] soc: qcom: ice: Fix the error code when 'qcom,ice'
+ property is not found
+
+When both 'ice' reg entry and 'qcom,ice' property are not found in DT, then
+it implies that ICE is not supported. So return -EOPNOTSUPP instead of
+-ENODEV to client drivers to specify ICE functionality is not supported.
+
+Fixes: b9ab7217dd7d ("soc: qcom: ice: Return proper error codes from devm_of_qcom_ice_get() instead of NULL")
+Reported-by: Marek Szyprowski <m.szyprowski@samsung.com>
+Closes: https://lore.kernel.org/linux-arm-msm/8bac0358-9da0-4cbb-98ee-333b85ba4908@samsung.com
+Signed-off-by: Manivannan Sadhasivam <manivannan.sadhasivam@oss.qualcomm.com>
+Link: https://lore.kernel.org/r/20260520155704.130803-1-manivannan.sadhasivam@oss.qualcomm.com
+Signed-off-by: Bjorn Andersson <andersson@kernel.org>
+
+[ Kario: on linux-yocto 6.18.54 (v6.18/standard/base at 8372c22a7d24),
+  after b9ab7217dd7d (patch 0020): the commit's hunk at 6.18's line.
+  Applied only where a build sets PHONE_QCM6490_ICE = "1". ]
+Upstream-Status: Backport [v7.2: 462a85f9f887a4fef36550bb76c7f7d7a0fa296c]
+---
+ drivers/soc/qcom/ice.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/soc/qcom/ice.c b/drivers/soc/qcom/ice.c
+index d1671fcdd1d8..d554c2862a9f 100644
+--- a/drivers/soc/qcom/ice.c
++++ b/drivers/soc/qcom/ice.c
+@@ -623,7 +623,7 @@ static struct qcom_ice *of_qcom_ice_get(struct device *dev)
+ 	struct device_node *node __free(device_node) = of_parse_phandle(dev->of_node,
+ 									"qcom,ice", 0);
+ 	if (!node)
+-		return ERR_PTR(-ENODEV);
++		return ERR_PTR(-EOPNOTSUPP);
+ 
+ 	pdev = of_find_device_by_node(node);
+ 	if (!pdev) {

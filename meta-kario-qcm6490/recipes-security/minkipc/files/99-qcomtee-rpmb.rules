@@ -1,0 +1,8 @@
+# Kario's (README, "QTEE"): the storage's RPMB nodes qtee_supplicant's RPMB
+# listener serves QTEE through, in its group: the names minkipc 1.2.10's
+# listener opens on UFS (rpmb_ufs.c: the UFS RPMB unit and the host's
+# queries; not rpmb_emmc.c's node, the module having no eMMC) and its own
+# rule gives them. The kernel also wants CAP_SYS_RAWIO (the unit's
+# drop-in). Its group alone: QTEE's clients have /dev/tee0's (qteeclnt).
+SUBSYSTEM=="bsg", KERNEL=="ufs-bsg0", GROUP="qteesupplicant", MODE="0660"
+SUBSYSTEM=="bsg", KERNEL=="0:0:0:49476", GROUP="qteesupplicant", MODE="0660"
