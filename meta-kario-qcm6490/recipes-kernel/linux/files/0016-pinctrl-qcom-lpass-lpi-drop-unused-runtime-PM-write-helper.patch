@@ -1,0 +1,143 @@
+From d798af0a0f271e6d1e000e9fed579d25317091c3 Mon Sep 17 00:00:00 2001
+From: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Date: Wed, 10 Jun 2026 23:30:12 +0530
+Subject: [PATCH] pinctrl: qcom: lpass-lpi: drop unused runtime-PM write
+ helper
+
+lpi_gpio_write() became unused after the PM clock runtime conversion
+switched write paths to register helper calls inside callers that already
+hold an active runtime-PM reference.
+
+With -Werror this triggers:
+  error: 'lpi_gpio_write' defined but not used [-Wunused-function]
+
+Drop the dead wrapper and rename the low-level MMIO helpers from
+__lpi_gpio_* to lpi_gpio_*_reg for neutral register-accessor naming.
+
+Fixes: b719ede389d8 ("pinctrl: qcom: lpass-lpi: Switch to PM clock framework for runtime PM")
+Reported-by: Nathan Chancellor <nathan@kernel.org>
+Closes: https://lore.kernel.org/all/f03850f6-186d-4988-a450-e6e95f24a551@kernel.org/
+Signed-off-by: Ajay Kumar Nandam <ajay.nandam@oss.qualcomm.com>
+Signed-off-by: Linus Walleij <linusw@kernel.org>
+
+[ Kario: on linux-yocto 6.18.54 (v6.18/standard/base at 8372c22a7d24),
+  after b719ede389d8 (patch 0015), which leaves lpi_gpio_write() unused
+  (-Wunused-function). ]
+Upstream-Status: Backport [v7.2: d798af0a0f271e6d1e000e9fed579d25317091c3]
+---
+ drivers/pinctrl/qcom/pinctrl-lpass-lpi.c | 50 +++++++++---------------
+ 1 file changed, 18 insertions(+), 32 deletions(-)
+
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+index a2aa73d2f555..0fbbbfe4f7d7 100644
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -52,15 +52,15 @@ static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
+ 	return state->tlmm_base + pin_offset + addr;
+ }
+ 
+-static void __lpi_gpio_read(struct lpi_pinctrl *state,
+-			    unsigned int pin, unsigned int addr, u32 *val)
++static void lpi_gpio_read_reg(struct lpi_pinctrl *state,
++			      unsigned int pin, unsigned int addr, u32 *val)
+ {
+ 	*val = ioread32(lpi_gpio_reg(state, pin, addr));
+ }
+ 
+-static void __lpi_gpio_write(struct lpi_pinctrl *state,
+-			     unsigned int pin, unsigned int addr,
+-			     unsigned int val)
++static void lpi_gpio_write_reg(struct lpi_pinctrl *state,
++			       unsigned int pin, unsigned int addr,
++			       unsigned int val)
+ {
+ 	iowrite32(val, lpi_gpio_reg(state, pin, addr));
+ }
+@@ -74,21 +74,7 @@ static int lpi_gpio_read(struct lpi_pinctrl *state, unsigned int pin,
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	__lpi_gpio_read(state, pin, addr, val);
+-
+-	return pm_runtime_put_autosuspend(state->dev);
+-}
+-
+-static int lpi_gpio_write(struct lpi_pinctrl *state, unsigned int pin,
+-			  unsigned int addr, unsigned int val)
+-{
+-	int ret;
+-
+-	ret = pm_runtime_resume_and_get(state->dev);
+-	if (ret < 0)
+-		return ret;
+-
+-	__lpi_gpio_write(state, pin, addr, val);
++	lpi_gpio_read_reg(state, pin, addr, val);
+ 
+ 	return pm_runtime_put_autosuspend(state->dev);
+ }
+@@ -150,7 +136,7 @@ static int lpi_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
+ 		return ret;
+ 
+ 	guard(mutex)(&pctrl->lock);
+-	__lpi_gpio_read(pctrl, pin, LPI_GPIO_CFG_REG, &val);
++	lpi_gpio_read_reg(pctrl, pin, LPI_GPIO_CFG_REG, &val);
+ 
+ 	/*
+ 	 * If this is the first time muxing to GPIO and the direction is
+@@ -160,23 +146,23 @@ static int lpi_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
+ 	 */
+ 	if (i == GPIO_FUNC && (val & LPI_GPIO_OE_MASK) &&
+ 	    !test_and_set_bit(group, pctrl->ever_gpio)) {
+-		__lpi_gpio_read(pctrl, group, LPI_GPIO_VALUE_REG, &io_val);
++		lpi_gpio_read_reg(pctrl, group, LPI_GPIO_VALUE_REG, &io_val);
+ 
+ 		if (io_val & LPI_GPIO_VALUE_IN_MASK) {
+ 			if (!(io_val & LPI_GPIO_VALUE_OUT_MASK))
+-				__lpi_gpio_write(pctrl, group,
+-						 LPI_GPIO_VALUE_REG,
+-						 io_val | LPI_GPIO_VALUE_OUT_MASK);
++				lpi_gpio_write_reg(pctrl, group,
++						   LPI_GPIO_VALUE_REG,
++						   io_val | LPI_GPIO_VALUE_OUT_MASK);
+ 		} else {
+ 			if (io_val & LPI_GPIO_VALUE_OUT_MASK)
+-				__lpi_gpio_write(pctrl, group,
+-						 LPI_GPIO_VALUE_REG,
+-						 io_val & ~LPI_GPIO_VALUE_OUT_MASK);
++				lpi_gpio_write_reg(pctrl, group,
++						   LPI_GPIO_VALUE_REG,
++						   io_val & ~LPI_GPIO_VALUE_OUT_MASK);
+ 		}
+ 	}
+ 
+ 	u32p_replace_bits(&val, i, LPI_GPIO_FUNCTION_MASK);
+-	__lpi_gpio_write(pctrl, pin, LPI_GPIO_CFG_REG, val);
++	lpi_gpio_write_reg(pctrl, pin, LPI_GPIO_CFG_REG, val);
+ 
+ 	return pm_runtime_put_autosuspend(pctrl->dev);
+ }
+@@ -335,17 +321,17 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int group,
+ 	guard(mutex)(&pctrl->lock);
+ 	if (output_enabled) {
+ 		val = u32_encode_bits(value ? 1 : 0, LPI_GPIO_VALUE_OUT_MASK);
+-		__lpi_gpio_write(pctrl, group, LPI_GPIO_VALUE_REG, val);
++		lpi_gpio_write_reg(pctrl, group, LPI_GPIO_VALUE_REG, val);
+ 	}
+ 
+-	__lpi_gpio_read(pctrl, group, LPI_GPIO_CFG_REG, &val);
++	lpi_gpio_read_reg(pctrl, group, LPI_GPIO_CFG_REG, &val);
+ 
+ 	u32p_replace_bits(&val, pullup, LPI_GPIO_PULL_MASK);
+ 	u32p_replace_bits(&val, LPI_GPIO_DS_TO_VAL(strength),
+ 			  LPI_GPIO_OUT_STRENGTH_MASK);
+ 	u32p_replace_bits(&val, output_enabled, LPI_GPIO_OE_MASK);
+ 
+-	__lpi_gpio_write(pctrl, group, LPI_GPIO_CFG_REG, val);
++	lpi_gpio_write_reg(pctrl, group, LPI_GPIO_CFG_REG, val);
+ 
+ 	return pm_runtime_put_autosuspend(pctrl->dev);
+ }
+-- 
+2.43.0
+
