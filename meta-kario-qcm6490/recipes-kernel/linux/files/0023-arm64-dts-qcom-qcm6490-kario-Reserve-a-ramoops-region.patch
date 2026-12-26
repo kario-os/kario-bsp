@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Sun, 20 Dec 2026 00:05:00 +0800
+Subject: [PATCH] arm64: dts: qcom: qcm6490-kario: Reserve a ramoops region
+
+Neither sc7280.dtsi, nor the PMICs' trees, nor the carriers' tree
+reserves memory for ramoops, so pstore has no backend on the QCM6490
+phones and a panic leaves nothing for the next boot to read.
+
+Reserve 4 MiB at 0xa9000000. Qualcomm's downstream yupik.dtsi, the
+SM7325 and QCM6490 Android BSP's, gives ramoops the first 2 MiB of it
+(its "qcom: ramoops" node, there all pmsg); its QCM6490 trees,
+yupik-iot.dtsi and yupikp-iot.dtsi, include it unchanged. ramoops lays
+out its zones from the region's start: the seven 256 KiB oops and panic
+records and the 256 KiB console fill those 2 MiB, and the 2 MiB pmsg
+zone comes after them. The sizes and the ECC are the OnePlus 6T's
+(sdm845-oneplus-common.dtsi), without its ftrace zone; the mapping is
+the default, write-combined, as there. No other reserved-memory node of
+the carriers' trees is between mpss_mem's end (0x9ae00000) and
+tz_stat_mem (0xc0000000).
+
+[ Kario: for the QCM6490 phones (the candybars' and the flip's tree,
+  both on qcm6490-kario.dtsi), whose kernel builds PSTORE_RAM and
+  PSTORE_CONSOLE (kario's phone-pstore.cfg). On linux-yocto 6.18.54
+  (v6.18/standard/base at 8372c22a7d24). Whether the module's boot
+  chain keeps the region across a panic's restart is not known yet. ]
+Upstream-Status: Pending [with the carriers' tree, patch 0001]
+---
+ arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+index 4c66ad6..5f91d16 100644
+--- a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
++++ b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+@@ -185,6 +185,20 @@
+ 			no-map;
+ 		};
+ 
++		/*
++		 * The panics' records and the console in the first 2 MiB, the
++		 * region Qualcomm's downstream yupik.dtsi gives ramoops on
++		 * these SoCs; pmsg after them.
++		 */
++		ramoops_mem: ramoops@a9000000 {
++			compatible = "ramoops";
++			reg = <0x0 0xa9000000 0x0 0x400000>;
++			record-size = <0x40000>;
++			console-size = <0x40000>;
++			pmsg-size = <0x200000>;
++			ecc-size = <16>;
++		};
++
+ 		tz_stat_mem: tz-stat@c0000000 {
+ 			reg = <0x0 0xc0000000 0x0 0x100000>;
+ 			no-map;

@@ -1,0 +1,193 @@
+From d38d3989745208394d905f8a44e8320ab53c59cc Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Wed, 23 Dec 2026 19:56:17 +0800
+Subject: [PATCH 2/2] connection: try a refused connect again, with a backoff
+
+When ModemManager refuses Connect, 1.2.0 logs "Failed to connect" and
+does nothing more, and the modem, which asked for the connection, waits
+for an address that never comes. On a OnePlus 6T (sdm845, ModemManager
+1.24.2) the IMS bearer's Connect was refused with
+MobileEquipment.Ipv6OnlyAllowed ("pdn-ipv4-call-disallowed: IPv6 only
+allowed") after 81voltd restarted while its earlier IMS bearer was
+still connected; the modem sent Stop Connection 20 s later and IMS
+stayed unregistered.
+
+A refused Connect is now tried again after 5 s, the wait doubled each
+time up to 120 s, for as long as the modem asks for the connection: a
+Stop Connection or the bearer going away ends it, and a connect that
+succeeds starts the next refusal at 5 s again. Each refusal is logged
+with the bearer, the IP type, ModemManager's reason and the wait.
+
+A refused CreateBearer left the connection in the table without a
+bearer, so every later Start Connection for the same APN and IP type
+was answered at once and never connected. It is removed now, and the
+next one creates the bearer again.
+
+Upstream's draft !11 goes the other way for Connect: 2f91fea ("connection:
+emit address changed signal on errors") sends an Address Changed
+indication with no address on the error and leaves the retry to the
+modem. In report 019 the modem, told nothing, gave up after 20 s and
+did not start the connection again; what it does with the indication
+has not been seen on a phone.
+
+[ Kario: report 019; tests/81voltd-test.py, scenarios refused and
+  create-refused ]
+
+Upstream-Status: Pending [to be reported to modem/81voltd; differs from !11's 2f91fea]
+---
+ qvd-connection.c | 56 ++++++++++++++++++++++++++++++++++++++++++++----
+ qvd-modem.c      |  9 ++++++++
+ 2 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/qvd-connection.c b/qvd-connection.c
+index 85e9fbe..514a675 100644
+--- a/qvd-connection.c
++++ b/qvd-connection.c
+@@ -8,6 +8,11 @@
+ 
+ #include "qvd-connection.h"
+ 
++// Seconds before connecting again after ModemManager refused it, doubled
++// each time up to the maximum.
++#define CONNECT_RETRY_FIRST 5
++#define CONNECT_RETRY_MAX 120
++
+ enum {
+ 	ADDR_CHANGED,
+ 	CONNECT_ERR,
+@@ -22,6 +27,8 @@ struct _QVDConnection {
+ 	MMBearerIpFamily ip_type;
+ 	gchar *addr;
+ 	gboolean requested;
++	guint retry_id;
++	guint retry_wait;
+ 
+ 	guint32 sub_id, conn_id;
+ 	guint8 local_id;
+@@ -68,6 +75,8 @@ static void qvd_connection_init(QVDConnection *conn)
+ // memory.
+ static void release_bearer(QVDConnection *conn)
+ {
++	g_clear_handle_id(&conn->retry_id, g_source_remove);
++
+ 	if (conn->bearer == NULL)
+ 		return;
+ 
+@@ -152,14 +161,44 @@ void qvd_connection_set_handles(QVDConnection *conn,
+ 	conn->local_id = local_id;
+ }
+ 
++static void start_connect(QVDConnection *conn);
++
++static gboolean retry_connect(gpointer data)
++{
++	QVDConnection *conn = QVD_CONNECTION(data);
++
++	conn->retry_id = 0;
++
++	if (conn->requested && conn->bearer != NULL)
++		start_connect(conn);
++
++	return G_SOURCE_REMOVE;
++}
++
++// A refused connect (the network's or the modem's: another call on the
++// same profile, an IP type it does not allow) is tried again while the
++// modem still asks for the connection: the modem is not told, and would
++// otherwise wait for an address forever.
+ static void on_connect(GObject *obj, GAsyncResult *res, gpointer data)
+ {
+ 	QVDConnection *conn = QVD_CONNECTION(data);
+ 	GError *err = NULL;
+ 
+ 	mm_bearer_connect_finish(MM_BEARER(obj), res, &err);
+-	if (err != NULL) {
++	if (err == NULL) {
++		conn->retry_wait = 0;
++	} else if (!conn->requested || MM_BEARER(obj) != conn->bearer || conn->retry_id != 0) {
+ 		g_printerr("Failed to connect: %s\n", err->message);
++	} else {
++		conn->retry_wait = CLAMP(conn->retry_wait * 2, CONNECT_RETRY_FIRST, CONNECT_RETRY_MAX);
++		conn->retry_id = g_timeout_add_seconds(conn->retry_wait, retry_connect, conn);
++		g_printerr("Failed to connect %s (%s): %s; trying again in %u s\n",
++			   qvd_connection_get_path(conn),
++			   conn->ip_type == MM_BEARER_IP_FAMILY_IPV4 ? "IPv4" : "IPv6",
++			   err->message, conn->retry_wait);
++	}
++
++	if (err != NULL) {
+ 		g_signal_emit(conn, conn_signals[CONNECT_ERR], 0, err);
+ 		g_clear_error(&err);
+ 	}
+@@ -167,14 +206,21 @@ static void on_connect(GObject *obj, GAsyncResult *res, gpointer data)
+ 	g_object_unref(conn);
+ }
+ 
++static void start_connect(QVDConnection *conn)
++{
++	mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
++}
++
+ void qvd_connection_connect(QVDConnection *conn)
+ {
+ 	g_assert(conn != NULL);
+ 
+ 	conn->requested = TRUE;
+ 
+-	if (conn->bearer != NULL)
+-		mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
++	if (conn->bearer != NULL) {
++		g_clear_handle_id(&conn->retry_id, g_source_remove);
++		start_connect(conn);
++	}
+ }
+ 
+ static void on_disconnect(GObject *obj, GAsyncResult *res, gpointer data)
+@@ -197,6 +243,8 @@ void qvd_connection_disconnect(QVDConnection *conn)
+ 	g_assert(conn != NULL);
+ 
+ 	conn->requested = FALSE;
++	conn->retry_wait = 0;
++	g_clear_handle_id(&conn->retry_id, g_source_remove);
+ 
+ 	if (conn->bearer != NULL)
+ 		mm_bearer_disconnect(conn->bearer, NULL, on_disconnect, g_object_ref(conn));
+@@ -229,7 +277,7 @@ void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer)
+ 			 G_CALLBACK(on_bearer_properties_changed), conn);
+ 
+ 	if (conn->requested)
+-		mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
++		start_connect(conn);
+ }
+ 
+ void qvd_connection_drop_bearer(QVDConnection *conn)
+diff --git a/qvd-modem.c b/qvd-modem.c
+index bd9a195..2f09fcb 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -94,9 +94,15 @@ static void qvd_modem_init(QVDModem *self)
+ {
+ }
+ 
++static gboolean is_connection(gpointer k, gpointer v, gpointer data)
++{
++	return v == data;
++}
++
+ static void create_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
+ {
+ 	GTask *task = G_TASK(data);
++	QVDModem *ctx = QVD_MODEM(g_task_get_source_object(task));
+ 	QVDConnection *conn;
+ 	GError *err = NULL;
+ 	MMBearer *bearer;
+@@ -104,6 +110,9 @@ static void create_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
+ 	bearer = mm_modem_create_bearer_finish(MM_MODEM(obj), res, &err);
+ 	if (err != NULL) {
+ 		g_printerr("Failed to create bearer: %s\n", err->message);
++		// Without a bearer the connection is no use to the next request.
++		g_hash_table_foreach_remove(ctx->bearers, is_connection,
++					    g_task_get_task_data(task));
+ 		g_task_return_error(task, err);
+ 		goto err;
+ 	}

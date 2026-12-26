@@ -1,0 +1,7 @@
+# NXP's NFC controller driver (nfc/, nfc_i2c.ko) and its eSE's (ese/,
+# p73.ko), which calls into it to have the controller power the eSE.
+obj-m += nfc/ ese/
+
+# The C side of CONFIG_NXP_NFC_I2C=m, which a Kconfig'd build would have
+# in autoconf.h: the eSE's driver asks IS_ENABLED(CONFIG_NXP_NFC_I2C).
+subdir-ccflags-y += -DCONFIG_NXP_NFC_I2C_MODULE

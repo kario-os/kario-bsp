@@ -1,0 +1,72 @@
+From 8047997fc9a8ada6459b52c4d17f00f72e2623b3 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Mon, 14 Dec 2026 04:20:00 +0800
+Subject: [PATCH] ASoC: qcom: q6voice-dai: Add a voice mixer on
+ RX_CODEC_DMA_RX_0
+
+q6voice-dai connects a voice path's playback to the MI2S RX ports only,
+which is all the Fairphone 5 needs: its earpiece is an I2S amplifier.
+Kario's QCM6490 reference phones have their earpiece on the WCD9370's EAR,
+which the RX macro feeds from the codec DMA port RX_CODEC_DMA_RX_0, so a
+call's voice has to go there.
+
+Add an "RX_CODEC_DMA_RX_0 Voice Mixer" as the MI2S ports have: its
+controls CS-Voice and VoiceMMode1 pick the port for that path's playback,
+and it routes to q6afe's RX_CODEC_DMA_RX_0. Kario's UCM profile of these
+phones (kario-bsp's alsa-ucm-conf-qcm6490, VoiceCall.conf) sets
+"RX_CODEC_DMA_RX_0 Voice Mixer VoiceMMode1".
+
+Upstream-Status: Pending
+---
+ sound/soc/qcom/qdsp6/q6voice-dai.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6voice-dai.c b/sound/soc/qcom/qdsp6/q6voice-dai.c
+index 2468380..924d0e3 100644
+--- a/sound/soc/qcom/qdsp6/q6voice-dai.c
++++ b/sound/soc/qcom/qdsp6/q6voice-dai.c
+@@ -304,6 +304,13 @@ static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
+ 		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
+ };
+ 
++static const struct snd_kcontrol_new rx_codec_dma_rx_0_mixer_controls[] = {
++	SOC_SINGLE_EXT("CS-Voice", RX_CODEC_DMA_RX_0, CS_VOICE, 1, 0,
++		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
++	SOC_SINGLE_EXT("VoiceMMode1", RX_CODEC_DMA_RX_0, VOICEMMODE1, 1, 0,
++		       q6voice_get_mixer_playback, q6voice_put_mixer_playback),
++};
++
+ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
+ 	SND_SOC_DAPM_AIF_IN("CS-VOICE_DL1", "CS-VOICE Playback", 0, SND_SOC_NOPM, 0, 0),
+ 	SND_SOC_DAPM_AIF_OUT("CS-VOICE_UL1", "CS-VOICE Capture", 0, SND_SOC_NOPM, 0, 0),
+@@ -330,6 +337,9 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
+ 	SND_SOC_DAPM_MIXER("QUIN_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
+ 			   quinary_mi2s_rx_mixer_controls,
+ 			   ARRAY_SIZE(quinary_mi2s_rx_mixer_controls)),
++	SND_SOC_DAPM_MIXER("RX_CODEC_DMA_RX_0 Voice Mixer", SND_SOC_NOPM, 0, 0,
++			   rx_codec_dma_rx_0_mixer_controls,
++			   ARRAY_SIZE(rx_codec_dma_rx_0_mixer_controls)),
+ };
+ 
+ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
+@@ -355,17 +365,20 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
+ 	{ "TERT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+ 	{ "QUAT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+ 	{ "QUIN_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
++	{ "RX_CODEC_DMA_RX_0 Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+ 	{ "PRI_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
+ 	{ "SEC_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
+ 	{ "TERT_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
+ 	{ "QUAT_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
+ 	{ "QUIN_MI2S_RX Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
++	{ "RX_CODEC_DMA_RX_0 Voice Mixer",	"VoiceMMode1",	"VOICEMMODE1_DL1" },
+ 
+ 	{ "PRI_MI2S_RX",		NULL,		"PRI_MI2S_RX Voice Mixer" },
+ 	{ "SEC_MI2S_RX",		NULL,		"SEC_MI2S_RX Voice Mixer" },
+ 	{ "TERT_MI2S_RX",		NULL,		"TERT_MI2S_RX Voice Mixer" },
+ 	{ "QUAT_MI2S_RX",		NULL,		"QUAT_MI2S_RX Voice Mixer" },
+ 	{ "QUIN_MI2S_RX",		NULL,		"QUIN_MI2S_RX Voice Mixer" },
++	{ "RX_CODEC_DMA_RX_0",		NULL,		"RX_CODEC_DMA_RX_0 Voice Mixer" },
+ };
+ 
+ static unsigned int q6voice_reg_read(struct snd_soc_component *component,

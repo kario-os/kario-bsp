@@ -1,0 +1,197 @@
+From 05bb68ade0c6cc2c0027c1290cf3413774c61ebd Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Wed, 23 Dec 2026 21:00:00 +0800
+Subject: [PATCH 11/11] QcomModulePkg: menus upright on a sideways panel
+
+Kario's QWERTY (ref-qwerty-qcm6490-4g) has its portrait panel mounted
+sideways (the SKU's rotate = 90): Kario's renderer turns its frames a
+quarter clockwise onto it, and the kernel's console turns the same way
+(fbcon=rotate:1), but ABL drew its menus (the unlock confirmation, the
+yellow, orange and red warnings, fastboot's menu) on the panel's own
+axes, so their text read sideways.
+
+Built with KARIO_ABL_ROTATE_CW (abl-kario sets it for the SKUs in the
+machine's PHONE_ROTATE_SKUS), DrawMenu lays a menu out on a landscape
+canvas, the panel's height wide and its width high (GetDisplayMode then
+takes the landscape layout: 80 characters a row and 25 rows on a 480x640
+panel), renders the string into it in bitmap mode and turns it a
+quarter clockwise onto the panel with one Blt, the renderer's turn
+(kario's paint/src/kms.rs, turned). Before each string the canvas is
+read back from the screen, so that what ABL clears (ConOut's
+ClearScreen) or restores (the boot logo) outside this file is on the
+canvas as it is on the screen. The boot logo's backup and restore keep
+the panel's own sizes.
+
+Without the define the file compiles as before: every change is under
+it. Not tried on a phone.
+
+Upstream-Status: Inappropriate [Kario's sideways panels]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ QcomModulePkg/Library/BootLib/DrawUI.c | 113 +++++++++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+
+diff --git a/QcomModulePkg/Library/BootLib/DrawUI.c b/QcomModulePkg/Library/BootLib/DrawUI.c
+index 2f1c0aa..50a28a5 100644
+--- a/QcomModulePkg/Library/BootLib/DrawUI.c
++++ b/QcomModulePkg/Library/BootLib/DrawUI.c
+@@ -221,6 +221,96 @@ VOID FreeBootLogoBltBuffer (VOID)
+   }
+ }
+ 
++#ifdef KARIO_ABL_ROTATE_CW
++/* The panel is mounted sideways (Kario's SKU with rotate = 90): the menus
++ * are laid out on a landscape canvas, the panel's height wide and its width
++ * high, and turned a quarter clockwise onto the panel, as Kario's renderer
++ * turns its frames. From here on the resolution is the canvas's; the boot
++ * logo's backup and restore above keep the panel's. */
++STATIC EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Canvas;
++STATIC EFI_GRAPHICS_OUTPUT_BLT_PIXEL *PanelBlt;
++
++STATIC UINT32 GetCanvasWidth (VOID)
++{
++  return GetResolutionHeight ();
++}
++
++STATIC UINT32 GetCanvasHeight (VOID)
++{
++  return GetResolutionWidth ();
++}
++
++#define GetResolutionWidth GetCanvasWidth
++#define GetResolutionHeight GetCanvasHeight
++
++/* Canvas pixel (X, Y) is panel pixel (Height - 1 - Y, X), Width and Height
++ * the canvas's: the panel is Height pixels wide. ToPanel copies the canvas
++ * into the panel's buffer, else the panel's buffer into the canvas. */
++STATIC VOID
++TurnCanvas (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *CanvasBuf,
++            EFI_GRAPHICS_OUTPUT_BLT_PIXEL *PanelBuf,
++            UINT32 Width,
++            UINT32 Height,
++            BOOLEAN ToPanel)
++{
++  UINTN X;
++  UINTN Y;
++  UINTN C;
++  UINTN P;
++
++  for (Y = 0; Y < Height; Y++) {
++    for (X = 0; X < Width; X++) {
++      C = Y * Width + X;
++      P = X * Height + (Height - 1 - Y);
++      if (ToPanel) {
++        PanelBuf[P] = CanvasBuf[C];
++      } else {
++        CanvasBuf[C] = PanelBuf[P];
++      }
++    }
++  }
++}
++
++/* The canvas as the panel shows it now, so that a string drawn on it keeps
++ * what is around it on the screen, as drawing on the screen does: ABL also
++ * clears the screen (ConOut's ClearScreen) and restores the boot logo
++ * outside this file. */
++STATIC EFI_STATUS
++ReadCanvas (UINT32 Width, UINT32 Height)
++{
++  UINTN Size = (UINTN)Width * Height * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL);
++  EFI_STATUS Status;
++
++  if (Canvas == NULL) {
++    Canvas = AllocatePool (Size);
++  }
++  if (PanelBlt == NULL) {
++    PanelBlt = AllocatePool (Size);
++  }
++  if (Canvas == NULL || PanelBlt == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Status = GraphicsOutputProtocol->Blt (
++      GraphicsOutputProtocol, PanelBlt, EfiBltVideoToBltBuffer, 0, 0, 0, 0,
++      Height, Width, Height * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++  if (Status != EFI_SUCCESS) {
++    return Status;
++  }
++  TurnCanvas (Canvas, PanelBlt, Width, Height, FALSE);
++  return EFI_SUCCESS;
++}
++
++STATIC EFI_STATUS
++ShowCanvas (UINT32 Width, UINT32 Height)
++{
++  TurnCanvas (Canvas, PanelBlt, Width, Height, TRUE);
++  return GraphicsOutputProtocol->Blt (
++      GraphicsOutputProtocol, PanelBlt, EfiBltBufferToVideo, 0, 0, 0, 0,
++      Height, Width, Height * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++}
++#endif
++
+ STATIC UINT32 GetDisplayMode  (VOID)
+ {
+   if (GetResolutionWidth () < GetResolutionHeight ()) {
+@@ -329,7 +419,11 @@ SetBltBuffer (EFI_IMAGE_OUTPUT *BltBuffer)
+ {
+   BltBuffer->Width = (UINT16)GetResolutionWidth ();
+   BltBuffer->Height = (UINT16)GetResolutionHeight ();
++#ifdef KARIO_ABL_ROTATE_CW
++  BltBuffer->Image.Bitmap = Canvas;
++#else
+   BltBuffer->Image.Screen = GraphicsOutputProtocol;
++#endif
+ }
+ 
+ STATIC VOID
+@@ -474,6 +568,14 @@ DrawMenu (MENU_MSG_INFO *TargetMenu, UINT32 *pHeight)
+     Status = EFI_OUT_OF_RESOURCES;
+     goto Exit;
+   }
++#ifdef KARIO_ABL_ROTATE_CW
++  Status = ReadCanvas (Width, Height);
++  if (Status != EFI_SUCCESS) {
++    DEBUG ((EFI_D_ERROR, "Failed to read the screen onto the canvas: %r\n",
++            Status));
++    goto Exit;
++  }
++#endif
+   SetBltBuffer (BltBuffer);
+ 
+   FontDisplayInfo = AllocateZeroPool (sizeof (EFI_FONT_DISPLAY_INFO) + 100);
+@@ -497,7 +599,11 @@ DrawMenu (MENU_MSG_INFO *TargetMenu, UINT32 *pHeight)
+   Status = gHiiFont->StringToImage (
+       gHiiFont,
+       /* Set to 0 for Bitmap mode */
++#ifdef KARIO_ABL_ROTATE_CW
++      EFI_HII_OUT_FLAG_WRAP, FontMessage,
++#else
+       EFI_HII_DIRECT_TO_SCREEN | EFI_HII_OUT_FLAG_WRAP, FontMessage,
++#endif
+       FontDisplayInfo, &BltBuffer, 0, /* BltX */
+       TargetMenu->Location,           /* BltY */
+       &RowInfoArray, &RowInfoArraySize, NULL);
+@@ -512,6 +618,12 @@ DrawMenu (MENU_MSG_INFO *TargetMenu, UINT32 *pHeight)
+   }
+ 
+   /* For Bitmap mode, use EfiBltBufferToVideo, and set DestX,DestY as needed */
++#ifdef KARIO_ABL_ROTATE_CW
++  Status = ShowCanvas (Width, Height);
++  if (Status != EFI_SUCCESS) {
++    DEBUG ((EFI_D_ERROR, "Failed to show the canvas: %r\n", Status));
++  }
++#else
+   GraphicsOutputProtocol->Blt (GraphicsOutputProtocol, BltBuffer->Image.Bitmap,
+                                EfiBltVideoToVideo, 0, /* SrcX */
+                                0,                     /* SrcY */
+@@ -520,6 +632,7 @@ DrawMenu (MENU_MSG_INFO *TargetMenu, UINT32 *pHeight)
+                                BltBuffer->Width, BltBuffer->Height,
+                                BltBuffer->Width *
+                                    sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
++#endif
+ 
+ Exit:
+   if (RowInfoArray) {
+-- 
+2.25.1
+

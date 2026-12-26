@@ -1,0 +1,235 @@
+From c510755161e8cb111883c18744a6989add3aaae0 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Wed, 23 Dec 2026 19:56:17 +0800
+Subject: [PATCH 1/2] connection: release the bearer with its signal handler
+
+81voltd 1.2.0 aborts when ModemManager exits after a connection was
+stopped:
+
+  ERROR:qvd-connection.c:201:on_bearer_properties_changed: assertion
+  failed: (conn->ip_type == MM_BEARER_IP_FAMILY_IPV4 ||
+  conn->ip_type == MM_BEARER_IP_FAMILY_IPV6)
+
+The connection connects a g-properties-changed handler on its MMBearer
+with itself as the data and no reference, and its dispose drops the
+bearer without disconnecting the handler. The bearer outlives it, as
+create_bearer_ready keeps the reference mm_modem_create_bearer_finish
+gave it. Once the connection is stopped (the server's reference goes)
+and the modem is removed (on_object_removed empties the table, the last
+reference), the handler is left with freed memory, and GDBusProxy calls
+it as ModemManager's name goes away (g-properties-changed with every
+property invalidated). Seen on a OnePlus 6T (sdm845, ModemManager
+1.24.2): Start Connection (IPv6, apn ims), Connect refused, Stop
+Connection 20 s later, then systemd restarted ModemManager.
+
+- release_bearer() disconnects the connection's handlers from the
+  bearer before dropping it, in dispose and when set_bearer replaces
+  the bearer; create_bearer_ready drops its own reference.
+
+- A bearer that goes away (its modem removed, or the bearer deleted by
+  someone else) ends the connection: qvd_connection_drop_bearer() drops
+  the bearer and, if the modem still asks for the connection, tells it
+  the address is gone, once. The next Start Connection waits for the
+  modem to come back, as at start-up. Before, a connection the server
+  still held kept the bearer's proxy, which follows the next
+  ModemManager's object at the same path: another bearer (Bearer/0 is
+  usually the data connection's after a restart), whose address was
+  sent to the modem and which the next Stop Connection disconnected.
+
+- on_object_removed with no QRTR modem (another modem removed, or
+  ModemManager exiting before 81voltd found one) called
+  mm_modem_get_path(NULL) and strcmp() on the NULL. The modem's own
+  handler is disconnected as it goes, too.
+
+- qvd_connection_disconnect asserted the bearer was there; a Stop
+  Connection after it went is fine now.
+
+- set_bearer connected a connection asked for before its bearer came
+  (two Start Connections for the same APN and IP type) without the
+  reference on_connect drops.
+
+Upstream's draft merge request !11 (rdacayan/error-propagate) fixes the
+handler in 172b49a ("connection: disconnect g-properties-changed signal
+when destroyed") as part of a larger rework; this is the change for
+1.2.0 (7c0cd944) until a release has it.
+
+[ Kario: report 019; tests/81voltd-test.py plays these against a fake
+  ModemManager (make 81voltd-check) ]
+
+Upstream-Status: Pending [to be reported to modem/81voltd with the reproducer; overlaps !11]
+---
+ qvd-connection.c | 33 +++++++++++++++++++++++++++++----
+ qvd-connection.h |  1 +
+ qvd-modem.c      | 32 +++++++++++++++-----------------
+ 3 files changed, 45 insertions(+), 21 deletions(-)
+
+diff --git a/qvd-connection.c b/qvd-connection.c
+index 1147409..85e9fbe 100644
+--- a/qvd-connection.c
++++ b/qvd-connection.c
+@@ -63,6 +63,18 @@ static void qvd_connection_init(QVDConnection *conn)
+ {
+ }
+ 
++// The bearer's handlers hold no reference to the connection: they go with
++// the bearer, or a bearer that outlives the connection calls them on freed
++// memory.
++static void release_bearer(QVDConnection *conn)
++{
++	if (conn->bearer == NULL)
++		return;
++
++	g_signal_handlers_disconnect_by_data(conn->bearer, conn);
++	g_clear_object(&conn->bearer);
++}
++
+ static void qvd_connection_dispose(GObject *obj)
+ {
+ 	QVDConnection *conn = QVD_CONNECTION(obj);
+@@ -70,7 +82,7 @@ static void qvd_connection_dispose(GObject *obj)
+ 	if (conn->addr != NULL)
+ 		g_free(g_steal_pointer(&conn->addr));
+ 
+-	g_clear_object(&conn->bearer);
++	release_bearer(conn);
+ }
+ 
+ QVDConnection *qvd_connection_new(MMBearerIpFamily ip_type)
+@@ -183,7 +195,6 @@ static void on_disconnect(GObject *obj, GAsyncResult *res, gpointer data)
+ void qvd_connection_disconnect(QVDConnection *conn)
+ {
+ 	g_assert(conn != NULL);
+-	g_assert(conn->bearer != NULL);
+ 
+ 	conn->requested = FALSE;
+ 
+@@ -209,13 +220,27 @@ static void on_bearer_properties_changed(GDBusProxy* bearer,
+ void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer)
+ {
+ 	g_assert(conn != NULL);
+-	g_assert(conn->bearer == NULL);
++	g_assert(bearer != NULL);
+ 
++	release_bearer(conn);
+ 	conn->bearer = g_object_ref(bearer);
+ 
+ 	g_signal_connect(bearer, "g-properties-changed",
+ 			 G_CALLBACK(on_bearer_properties_changed), conn);
+ 
+ 	if (conn->requested)
+-		mm_bearer_connect(conn->bearer, NULL, on_connect, conn);
++		mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
++}
++
++void qvd_connection_drop_bearer(QVDConnection *conn)
++{
++	g_assert(conn != NULL);
++
++	release_bearer(conn);
++	g_clear_pointer(&conn->addr, g_free);
++
++	if (conn->requested) {
++		conn->requested = FALSE;
++		g_signal_emit(conn, conn_signals[ADDR_CHANGED], 0, conn->ip_type, NULL);
++	}
+ }
+diff --git a/qvd-connection.h b/qvd-connection.h
+index 2cf7f15..5ed9c9e 100644
+--- a/qvd-connection.h
++++ b/qvd-connection.h
+@@ -29,6 +29,7 @@ void qvd_connection_set_handles(QVDConnection *conn,
+ void qvd_connection_connect(QVDConnection *conn);
+ void qvd_connection_disconnect(QVDConnection *conn);
+ void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer);
++void qvd_connection_drop_bearer(QVDConnection *conn);
+ 
+ G_END_DECLS
+ 
+diff --git a/qvd-modem.c b/qvd-modem.c
+index efee61f..bd9a195 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -111,6 +111,7 @@ static void create_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
+ 	conn = QVD_CONNECTION(g_task_get_task_data(task));
+ 
+ 	qvd_connection_set_bearer(conn, bearer);
++	g_object_unref(bearer);
+ 
+ 	g_task_return_boolean(task, TRUE);
+ 
+@@ -149,14 +150,13 @@ static void on_modem_props_changed(GDBusProxy *modem,
+ 				   char **invalidated,
+ 				   gpointer data)
+ {
+-	struct qvd_bearer_config *config;
+ 	QVDModem *ctx = QVD_MODEM(data);
+ 	QVDConnection *conn;
+ 	GHashTableIter tracked_bearers;
+ 	GVariantIter *props;
+-	gpointer k, v;
+-	GVariant *prop;
+-	gchar *name;
++	gpointer v;
++	GVariant *prop = NULL;
++	gchar *name = NULL;
+ 
+ 	g_variant_get(changed, "a{sv}", &props);
+ 	while (g_variant_iter_loop(props, "{sv}", &name, &prop)) {
+@@ -172,15 +172,13 @@ static void on_modem_props_changed(GDBusProxy *modem,
+ 	g_free(name);
+ 
+ 	g_hash_table_iter_init(&tracked_bearers, ctx->bearers);
+-	while (g_hash_table_iter_next(&tracked_bearers, &k, &v)) {
+-		config = k;
++	while (g_hash_table_iter_next(&tracked_bearers, NULL, &v)) {
+ 		conn = QVD_CONNECTION(v);
+ 
+ 		if (!is_bearer_listed(conn, prop)) {
+-			g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0,
+-				      QVD_CONNECTION(v), config->ip_type, NULL);
++			g_warning("Bearer removed remotely: path: %s\n", qvd_connection_get_path(conn));
++			qvd_connection_drop_bearer(conn);
+ 			g_hash_table_iter_remove(&tracked_bearers);
+-			g_warning("Bearer removed remotely");
+ 		}
+ 	}
+ 
+@@ -231,13 +229,9 @@ static void on_object_added(QVDConnection *conn,
+ 	}
+ }
+ 
+-static void send_bearer_disconnected(gpointer k, gpointer v, gpointer data)
++static void drop_bearer(gpointer k, gpointer v, gpointer data)
+ {
+-	struct qvd_bearer_config *config = k;
+-	QVDModem *ctx = QVD_MODEM(data);
+-	QVDConnection *conn = QVD_CONNECTION(v);
+-
+-	g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0, conn, config->ip_type, NULL);
++	qvd_connection_drop_bearer(QVD_CONNECTION(v));
+ }
+ 
+ 
+@@ -249,16 +243,20 @@ static void on_object_removed(QVDConnection *conn,
+ 	const gchar *removed_path, *path;
+ 
+ 	removed_path = mm_object_get_path(MM_OBJECT(object));
+-	path = mm_modem_get_path(ctx->modem);
+ 
+ 	g_info("ModemManager removed object: path: %s\n", removed_path);
++	if (ctx->modem == NULL)
++		return;
++
++	path = mm_modem_get_path(ctx->modem);
+ 	if (strcmp(path, removed_path))
+ 		return;
+ 
+ 	g_warning("ModemManager QRTR modem removed: path: %s\n", path);
+ 
+-	g_hash_table_foreach(ctx->bearers, send_bearer_disconnected, ctx);
++	g_hash_table_foreach(ctx->bearers, drop_bearer, NULL);
+ 	g_hash_table_remove_all(ctx->bearers);
++	g_signal_handlers_disconnect_by_data(ctx->modem, ctx);
+ 	g_clear_object(&ctx->modem);
+ }
+ 
