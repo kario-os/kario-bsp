@@ -1,0 +1,11 @@
+# Calls, messages and the modem's other QMI traffic come over its QRTR
+# channel (GLINK's IPCRTR on the modem's remoteproc). The kernel makes
+# every GLINK channel able to wake the system but leaves it off (the 6T's
+# sdm845-mainline does; on the QCM6490, linux-yocto 6.18 with
+# meta-kario-qcm6490's patch 0012): without this a suspended phone hears
+# of a call or an SMS only at its next wake. The QCM6490 ADSP's channel
+# (PMIC_RTR_ADSP_APPS) stays off: there every message would wake the
+# phone, the battery manager's replies to battery reads too. A charger
+# plugged in or pulled out wakes it by the battery manager's device
+# (meta-kario-qcm6490's patch 0013).
+ACTION=="add", SUBSYSTEM=="rpmsg", KERNEL=="@MODEM@:glink-edge.IPCRTR.*", ATTR{power/wakeup}="enabled"

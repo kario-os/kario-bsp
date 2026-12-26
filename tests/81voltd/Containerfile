@@ -1,0 +1,7 @@
+# `make 81voltd-check`: tests/81voltd-test.py's runs of 81voltd's
+# connections with libmm-glib (Debian 13's), for build hosts without its
+# headers.
+FROM docker.io/library/debian:trixie
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config libmm-glib-dev libglib2.0-dev \
+    dbus-daemon dbus-bin dbus-session-bus-common patch python3 \
+    && rm -rf /var/lib/apt/lists/*

@@ -1,0 +1,138 @@
+From e0b384a7341d654bd83ed8a32c96af150401dd3d Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Tue, 15 Dec 2026 19:30:00 +0800
+Subject: [PATCH 9/9] QcomModulePkg: a charger-mode boot counts no try of its
+ slot
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ABL decided twice whether a boot is charger mode, each time asking the
+PMIC (TargetPauseForBatteryCharge) and devinfo's charger screen: in
+FindBootableSlot, which counts no try of a slot on trial in charger
+mode (IsABRetryCountUpdateRequired), and in UpdateCmdLine, which adds
+androidboot.mode=charger. Both now take one answer, read once a boot
+(KarioChargerBoot): a boot the kernel starts in charger mode runs only
+the charger's screen, which can neither mark its slot successful nor
+tell against it, and spends no try; a boot that spends none for charger
+mode is one. Holding the power key there reboots: a warm reset, not
+charger mode, so that boot counts as before (kario docs/43 §8.4).
+
+Upstream-Status: Inappropriate [Kario's boot rules]
+SPDX-License-Identifier: BSD-3-Clause
+---
+ .../Application/LinuxLoader/LinuxLoader.c       |  8 +-------
+ QcomModulePkg/Include/Library/KarioAbl.h        |  7 +++++++
+ QcomModulePkg/Library/BootLib/KarioAbl.c        | 17 +++++++++++++++++
+ QcomModulePkg/Library/BootLib/UpdateCmdLine.c   |  8 +-------
+ 4 files changed, 26 insertions(+), 14 deletions(-)
+
+diff --git a/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c b/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+index f38e18a..9041c4b 100755
+--- a/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
++++ b/QcomModulePkg/Application/LinuxLoader/LinuxLoader.c
+@@ -107,16 +107,10 @@ GetRebootReason (UINT32 *ResetReason)
+ 
+ BOOLEAN IsABRetryCountUpdateRequired (VOID)
+ {
+-  BOOLEAN BatteryStatus;
+-
+-  /* Check power off charging */
+-  TargetPauseForBatteryCharge (&BatteryStatus);
+-
+   /* Do not decrement bootable retry count in below states:
+      * fastboot, fastbootd, charger, recovery
+      */
+-  if ((BatteryStatus &&
+-       IsChargingScreenEnable ()) ||
++  if (KarioChargerBoot () ||
+        BootIntoFastboot ||
+        BootIntoRecovery) {
+     return FALSE;
+diff --git a/QcomModulePkg/Include/Library/KarioAbl.h b/QcomModulePkg/Include/Library/KarioAbl.h
+index b390661..8ebf091 100644
+--- a/QcomModulePkg/Include/Library/KarioAbl.h
++++ b/QcomModulePkg/Include/Library/KarioAbl.h
+@@ -62,4 +62,11 @@ KarioSetBootColor (KARIO_COLOR Color);
+ KARIO_COLOR
+ KarioBootColorOf (VOID);
+ 
++/* Whether ABL starts this boot in charger mode, read once: the try a
++ * slot on trial spends (IsABRetryCountUpdateRequired: none in charger
++ * mode) and the command line's androidboot.mode=charger go by the same
++ * answer (kario docs/43 §8.4). */
++BOOLEAN
++KarioChargerBoot (VOID);
++
+ #endif
+diff --git a/QcomModulePkg/Library/BootLib/KarioAbl.c b/QcomModulePkg/Library/BootLib/KarioAbl.c
+index 234599b..1ee9c3f 100644
+--- a/QcomModulePkg/Library/BootLib/KarioAbl.c
++++ b/QcomModulePkg/Library/BootLib/KarioAbl.c
+@@ -11,11 +11,14 @@
+ #include <Library/DeviceInfo.h>
+ #include <Library/PartitionTableUpdate.h>
+ #include <Library/Recovery.h>
++#include <Library/UpdateCmdLine.h>
+ 
+ STATIC BOOLEAN Rescue;
+ STATIC KARIO_COLOR BootColor = KARIO_ORANGE;
+ STATIC BOOLEAN ShippedRead;
+ STATIC BOOLEAN Shipped;
++STATIC BOOLEAN ChargerRead;
++STATIC BOOLEAN Charger;
+ 
+ /* misc from its start through Kario's record, in whole pages: a partial
+  * block written back would be padded with zeros. */
+@@ -229,3 +232,17 @@ KarioBootColorOf (VOID)
+ {
+   return BootColor;
+ }
++
++BOOLEAN
++KarioChargerBoot (VOID)
++{
++  BOOLEAN BatteryStatus = FALSE;
++
++  if (ChargerRead)
++    return Charger;
++  ChargerRead = TRUE;
++  /* Not fatal: on an error BatteryStatus stays FALSE, a normal boot. */
++  TargetPauseForBatteryCharge (&BatteryStatus);
++  Charger = BatteryStatus && IsChargingScreenEnable ();
++  return Charger;
++}
+diff --git a/QcomModulePkg/Library/BootLib/UpdateCmdLine.c b/QcomModulePkg/Library/BootLib/UpdateCmdLine.c
+index a35de6b..e11ca55 100644
+--- a/QcomModulePkg/Library/BootLib/UpdateCmdLine.c
++++ b/QcomModulePkg/Library/BootLib/UpdateCmdLine.c
+@@ -584,7 +584,6 @@ UpdateCmdLine (CONST CHAR8 *CmdLine,
+   BOOLEAN MultiSlotBoot;
+   CHAR8 ChipBaseBand[CHIP_BASE_BAND_LEN];
+   CHAR8 *BootDevBuf = NULL;
+-  BOOLEAN BatteryStatus;
+   CHAR8 StrSerialNum[SERIAL_NUM_SIZE];
+   BOOLEAN MdtpActive = FALSE;
+   UpdateCmdLineParamList Param = {0};
+@@ -660,17 +659,12 @@ UpdateCmdLine (CONST CHAR8 *CmdLine,
+   CmdLineLen += AsciiStrLen (UsbSerialCmdLine);
+   CmdLineLen += AsciiStrLen (StrSerialNum);
+ 
+-  /* Ignore the EFI_STATUS return value as the default Battery Status = 0 and is
+-   * not fatal */
+-  TargetPauseForBatteryCharge (&BatteryStatus);
+-
+   if (FfbmStr && FfbmStr[0] != '\0') {
+     CmdLineLen += AsciiStrLen (AndroidBootMode);
+     CmdLineLen += AsciiStrLen (FfbmStr);
+     /* reduce kernel console messages to speed-up boot */
+     CmdLineLen += AsciiStrLen (LogLevel);
+-  } else if (BatteryStatus &&
+-             IsChargingScreenEnable () &&
++  } else if (KarioChargerBoot () &&
+              !Recovery) {
+     DEBUG ((EFI_D_INFO, "Device will boot into off mode charging mode\n"));
+     PauseAtBootUp = 1;
+-- 
+2.43.7
+

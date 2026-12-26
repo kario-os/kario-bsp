@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: The Kario Authors <dev@kario.invalid>
+Date: Sat, 19 Dec 2026 21:00:00 +0800
+Subject: [PATCH] arm64: dts: qcom: qcm6490-kario: Enable the inline crypto
+ engine
+
+sc7280.dtsi's UFS host names its inline crypto engine (qcom,ice), whose
+node the dtsi leaves enabled; the UFS host is the carriers' storage.
+Enable the engine in the carriers' tree too, as boards do whose SoC's
+dtsi leaves it disabled, so that the tree stays right should sc7280.dtsi
+leave it to the boards.
+
+The engine and the UFS host are enabled or disabled together: with UFS's
+crypto built, a disabled engine leaves of_qcom_ice_get() no device for
+the phandle, and UFS's probe fails with -ENODEV.
+
+[ Kario: for the QCM6490 phones (the candybars' and the flip's tree,
+  both on qcm6490-kario.dtsi), with UFS's crypto and patches 0020-0021.
+  Applied only where a build sets PHONE_QCM6490_ICE = "1". On
+  linux-yocto 6.18.54 (v6.18/standard/base at 8372c22a7d24), whose
+  sc7280.dtsi enables the engine already. ]
+Upstream-Status: Pending [with the carriers' tree, patch 0001]
+---
+ arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+index 4c66ad6..14a6ba3 100644
+--- a/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
++++ b/arch/arm64/boot/dts/qcom/qcm6490-kario.dtsi
+@@ -361,6 +361,15 @@
+ 	status = "okay";
+ };
+ 
++&ice {
++	/*
++	 * UFS's inline crypto engine, which sc7280.dtsi's UFS node names
++	 * (qcom,ice). Never disabled while UFS names it: qcom-ice then has
++	 * no device for UFS, and UFS's probe fails.
++	 */
++	status = "okay";
++};
++
+ &ipa {
+ 	qcom,gsi-loader = "self";
+ 	memory-region = <&ipa_fw_mem>;
